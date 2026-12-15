@@ -45,15 +45,8 @@ var (
 	errMFABadCode     = errors.New("that code is not valid")
 )
 
-// mfaEnforced reports whether an account must satisfy MFA to sign in.
-//
-// Default "all": every account. MFA_ENFORCEMENT=none turns the requirement off without removing
-// anyone's enrolment - an operator-level safety valve for the case where something goes wrong
-// during rollout and people would otherwise be locked out of their own records. It is deliberately
-// not settable per user from the UI: that would be a bypass rather than a configuration.
-func mfaEnforced() bool {
-	return !strings.EqualFold(strings.TrimSpace(env("MFA_ENFORCEMENT", "all")), "none")
-}
+// Whether MFA is required is decided in mfapolicy.go: a practice-wide setting a SUPER_ADMIN can
+// switch on and off in Settings, with MFA_ENFORCEMENT=none as the operator's emergency override.
 
 // ---------- secret encryption ----------
 

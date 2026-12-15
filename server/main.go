@@ -278,6 +278,7 @@ func main() {
 	mux.HandleFunc("POST /api/auth/mfa/enroll/confirm", s.handleMFAEnrollConfirm)
 	mux.HandleFunc("GET /api/auth/mfa/status", s.requireAuth(s.handleMFAStatus))
 	mux.HandleFunc("POST /api/auth/mfa/disable", s.requireAuth(s.handleMFADisable))
+	mux.HandleFunc("PUT /api/auth/mfa/policy", s.requireAuth(s.handleMFAPolicy))
 
 	// Trusted devices.
 	mux.HandleFunc("GET /api/auth/devices", s.requireAuth(s.handleListDevices))
@@ -514,6 +515,12 @@ func main() {
 	// Patient profile photos. Additive and idempotent.
 	if err := s.ensurePatientPhotoSchema(context.Background()); err != nil {
 		log.Printf("patient photos: %v - the patient photo feature will not work until this is resolved", err)
+	}
+
+	// Practice-wide two-step verification switch (Settings -> Security). Additive, idempotent.
+	// If this fails, sign-in falls back to requiring MFA - see mfaPolicyRequired.
+	if err := s.ensureSecuritySettingsSchema(context.Background()); err != nil {
+		log.Printf("security settings: %v - two-step verification stays required until this is resolved", err)
 	}
 
 	// Claims & Billing Settings k/v store and reason-code catalog. Additive, idempotent.

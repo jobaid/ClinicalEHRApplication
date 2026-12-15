@@ -114,6 +114,12 @@ export async function disableMfa(password) {
   return api("/api/auth/mfa/disable", { method: "POST", body: { password } });
 }
 
+// Practice-wide switch, SUPER_ADMIN only: require two-step verification for every account (true)
+// or make it optional per account (false). The admin's current password is required either way.
+export async function setMfaPolicy(required, password) {
+  return api("/api/auth/mfa/policy", { method: "PUT", body: { required: !!required, password } });
+}
+
 export async function listTrustedDevices() {
   const res = await api("/api/auth/devices");
   return res.devices || [];

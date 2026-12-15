@@ -221,6 +221,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// envOff: the operator's emergency override (MFA_ENFORCEMENT=none) - nobody is challenged.
+	// required: the practice setting from Settings -> Security, unless the override is on.
+	envOff := mfaEnvOverride()
+	required := !envOff && s.mfaPolicyRequired(r.Context())
+
 	switch {
 	case u.IsDemo:
 		// The one MFA exemption in the system, and it is narrow by construction.
@@ -237,15 +242,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.recordLoginAudit(r.Context(), u, "Demo sign-in (MFA not required)")
 		s.completeLogin(w, r, u, "demo account", body.Remember)
 
-	case state.Enabled && mfaEnforced():
-		// Enrolled AND the requirement is on.
+	case state.Enabled && !envOff:
+		// Enrolled. Verified whether or not the practice requires it: an account that turned
+		// two-step verification on for itself keeps it when the practice setting is off.
 		//
-		// The mfaEnforced() half matters: without it, MFA_ENFORCEMENT=none suppressed new
-		// enrolments but still challenged everybody who was already enrolled, which is every
-		// established account - so the switch had no visible effect on a running system and
-		// contradicted what mfaEnforced() documents itself as doing. Enrolments are kept either
-		// way, so setting the variable back to "all" restores the second factor for everyone
-		// without anybody re-scanning a QR code.
+		// Only the operator override skips it. Without that exception MFA_ENFORCEMENT=none would
+		// still challenge every enrolled account - every established one - and so have no visible
+		// effect on a running system. Enrolments are kept either way, so removing the override
+		// restores the second factor without anybody re-scanning a QR code.
 		//
 		// This browser may already have proved the second factor within the last 30 days.
 		if s.trustedDeviceValid(r.Context(), r, u.UID) {
@@ -263,7 +267,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"backupCodes": s.backupCodesRemaining(r.Context(), u.UID),
 		})
 
-	case mfaEnforced():
+	case required:
 		// Required but not set up. Enrolment is offered here rather than refused, so turning the
 		// requirement on does not lock out accounts that predate it - they enrol on next sign-in.
 		challenge, err := s.issueChallengeToken(u, body.Remember)
@@ -278,9 +282,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
-		// Password only. Recorded distinctly when the account HAS an enrolment that the operator
-		// switch is overriding, so the login audit never reads as though this account simply had
-		// no second factor configured.
+		// Password only: two-step verification is optional and this account has not turned it on,
+		// or the operator override is on. Recorded distinctly when the account HAS an enrolment
+		// the override is skipping, so the login audit never reads as though this account simply
+		// had no second factor configured.
 		if state.Enabled {
 			s.recordLoginAudit(r.Context(), u, "Sign-in without MFA (MFA_ENFORCEMENT=none overrides enrolment)")
 			s.completeLogin(w, r, u, "password only - enforcement disabled", body.Remember)
@@ -492,13 +497,20 @@ func (s *Server) handleMFAStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "could not list trusted devices")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"enabled":           state.Enabled,
-		"enforced":          mfaEnforced(),
+		"enforced":          s.mfaEnforced(r.Context()),
 		"backupCodesLeft":   s.backupCodesRemaining(r.Context(), u.UID),
 		"trustedDevices":    devices,
 		"trustedDeviceDays": int(trustedDeviceTTL.Hours() / 24),
-	})
+		"isDemo":            u.IsDemo,
+		// Only an account admin sees, and may change, the practice-wide switch.
+		"canManagePolicy": u.Role == "SUPER_ADMIN" && !u.IsDemo,
+	}
+	for k, v := range s.mfaPolicyInfo(r.Context()) {
+		out[k] = v
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleMFADisable turns MFA off, which also ends every trusted device for the account.
@@ -516,11 +528,14 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.authenticate(r.Context(), u.Email, body.Password); err != nil {
-		writeErr(w, http.StatusUnauthorized, "that password is not correct")
+		// 403, not 401: the browser client treats any 401 as an expired session and signs out, so a
+		// mistyped password would end the session instead of showing this message. Matches
+		// handleChangePassword.
+		writeErr(w, http.StatusForbidden, "that password is not correct")
 		return
 	}
-	if mfaEnforced() {
-		writeErr(w, http.StatusForbidden, "multi-factor authentication is required for all accounts and cannot be turned off")
+	if s.mfaEnforced(r.Context()) {
+		writeErr(w, http.StatusForbidden, "two-step verification is required for all accounts in this practice and cannot be turned off")
 		return
 	}
 	if err := s.disableMFA(r.Context(), u.UID); err != nil {

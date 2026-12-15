@@ -54,9 +54,10 @@ services:
       # after the first sign-in anyway. See server/bootstrap.go.
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
-      # "all" (the default) sends every account through authenticator enrolment; "none" turns the
-      # requirement off without deleting anyone's enrolment. Defaulting to "all" here means the
-      # secure setting is what you get by forgetting to set it.
+      # Whether two-step verification is required is now chosen in the app: Settings -> Security ->
+      # "Practice two-step verification" (account admins only; required by default). This variable
+      # is the emergency override: "none" switches MFA off for everyone, whatever the app says,
+      # without deleting anyone's enrolment. "all" (the default) leaves the decision to the app.
       #
       # This line was missing, so MFA_ENFORCEMENT in .env.docker was read by nothing and the
       # server always enforced MFA regardless of what the file said.

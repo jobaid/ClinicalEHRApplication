@@ -4,7 +4,7 @@ import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { signIn, signOutUser, fetchUserProfile, createUserAccount, changeOwnPassword, adminResetPassword,
   verifyMfa, startMfaEnrollment, confirmMfaEnrollment, securityStatus, listTrustedDevices,
-  revokeTrustedDevice, revokeAllTrustedDevices, demoInfo } from "./firebase/authService";
+  revokeTrustedDevice, revokeAllTrustedDevices, demoInfo, disableMfa, setMfaPolicy } from "./firebase/authService";
 import { useFirestoreCollection, setDocument, updateDocument, addDocument, deleteDocument, newBatch, docRef } from "./firebase/firestoreService";
 import { api, apiBlob, onTokenChange, API_BASE, getToken } from "./firebase/apiClient";
 import DoctorWorkspace from "./DoctorWorkspace";
@@ -4286,6 +4286,10 @@ function SecuritySettings() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [confirmAll, setConfirmAll] = useState(false);
+  // null = closed; true/false = asking to turn the practice requirement on/off.
+  const [confirmPolicy, setConfirmPolicy] = useState(null);
+  const [confirmDisable, setConfirmDisable] = useState(false);
+  const [showSetup, setShowSetup] = useState(false);
 
   async function load() {
     try {
@@ -4338,14 +4342,56 @@ function SecuritySettings() {
 
   return (
     <div className="space-y-4">
+      {status.canManagePolicy && (
+        <Card className="p-4">
+          <SectionTitle>Practice two-step verification</SectionTitle>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm">
+                <span className={`text-[11px] font-semibold rounded-full px-2 py-0.5 border ${status.policyRequired
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-slate-100 text-slate-600 border-slate-200"}`}>
+                  {status.policyRequired ? "Enabled" : "Disabled"}
+                </span>
+                <span className="text-slate-700">Require two-step verification for all accounts</span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                {status.policyRequired
+                  ? "Every account must use an authenticator app. Accounts without one set it up at their next sign-in."
+                  : "Optional. Each person can turn it on for their own account below."}
+              </p>
+              {status.policyUpdatedAt && (
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Last changed {fmtDateTime(status.policyUpdatedAt.slice(0, 16).replace("T", " "))} by {status.policyUpdatedBy}
+                </p>
+              )}
+            </div>
+            <button
+              onClick={() => setConfirmPolicy(!status.policyRequired)}
+              className={`shrink-0 text-xs font-medium rounded-lg px-3 py-1.5 border ${status.policyRequired
+                ? "text-rose-600 border-rose-200 bg-rose-50 hover:bg-rose-100"
+                : "text-white border-teal-600 bg-teal-600 hover:bg-teal-700"}`}
+            >
+              {status.policyRequired ? "Disable" : "Enable"}
+            </button>
+          </div>
+          {status.envOverride && (
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5 mt-2">
+              The server setting MFA_ENFORCEMENT=none is switching two-step verification off for everyone,
+              whatever is chosen here. Remove it from the server configuration for this setting to take effect.
+            </p>
+          )}
+        </Card>
+      )}
+
       <Card className="p-4">
         <SectionTitle>Two-step verification</SectionTitle>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-sm">
               <ShieldCheck size={15} className={status.enabled ? "text-emerald-600" : "text-slate-400"} />
               <span className={status.enabled ? "text-emerald-700 font-medium" : "text-slate-500"}>
-                {status.enabled ? "On — authenticator app" : "Not set up"}
+                {status.enabled ? "Enabled — authenticator app" : "Disabled"}
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-1">
@@ -4354,15 +4400,32 @@ function SecuritySettings() {
                 : "Optional for your account."}
             </p>
           </div>
-          {status.enabled && (
-            <div className="text-right">
-              <div className="text-xs text-slate-400">Backup codes left</div>
-              <div className={`text-lg font-semibold ${status.backupCodesLeft <= 2 ? "text-amber-600" : "text-slate-700"}`}>
-                {status.backupCodesLeft}
+          <div className="flex items-center gap-3 shrink-0">
+            {status.enabled && (
+              <div className="text-right">
+                <div className="text-xs text-slate-400">Backup codes left</div>
+                <div className={`text-lg font-semibold ${status.backupCodesLeft <= 2 ? "text-amber-600" : "text-slate-700"}`}>
+                  {status.backupCodesLeft}
+                </div>
               </div>
-            </div>
-          )}
+            )}
+            {!status.isDemo && !status.enabled && (
+              <button onClick={() => setShowSetup(true)} className="text-xs font-medium text-white bg-teal-600 border border-teal-600 rounded-lg px-3 py-1.5 hover:bg-teal-700">
+                Enable
+              </button>
+            )}
+            {!status.isDemo && status.enabled && !status.enforced && (
+              <button onClick={() => setConfirmDisable(true)} className="text-xs font-medium text-rose-600 border border-rose-200 bg-rose-50 rounded-lg px-3 py-1.5 hover:bg-rose-100">
+                Disable
+              </button>
+            )}
+          </div>
         </div>
+        {status.enabled && status.enforced && !status.isDemo && (
+          <p className="text-[11px] text-slate-400 mt-2">
+            It can&apos;t be disabled while the practice requires it for every account.
+          </p>
+        )}
         {status.enabled && status.backupCodesLeft <= 2 && (
           <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5 mt-2">
             You are running low on backup codes. If you lose your phone with none left, an administrator
@@ -4432,7 +4495,163 @@ function SecuritySettings() {
           </div>
         </Modal>
       )}
+
+      {confirmPolicy !== null && (
+        <PasswordConfirmModal
+          title={confirmPolicy ? "Enable two-step verification for everyone?" : "Disable required two-step verification?"}
+          message={confirmPolicy
+            ? "Every account will need an authenticator app. People who have not set one up will be asked to at their next sign-in."
+            : "Two-step verification becomes optional. Accounts that have it turned on keep using it; everyone else signs in with a password only."}
+          confirmLabel={confirmPolicy ? "Enable for everyone" : "Disable requirement"}
+          danger={!confirmPolicy}
+          onConfirm={async (password) => { await setMfaPolicy(confirmPolicy, password); await load(); }}
+          onClose={() => setConfirmPolicy(null)}
+        />
+      )}
+
+      {confirmDisable && (
+        <PasswordConfirmModal
+          title="Disable two-step verification?"
+          message="Your account will sign in with a password only, and every trusted device is forgotten. Your authenticator app entry and backup codes stop working."
+          confirmLabel="Disable"
+          danger
+          onConfirm={async (password) => { await disableMfa(password); await load(); }}
+          onClose={() => setConfirmDisable(false)}
+        />
+      )}
+
+      {showSetup && (
+        <MfaSetupModal onClose={() => setShowSetup(false)} onDone={() => { setShowSetup(false); load(); }} />
+      )}
     </div>
+  );
+}
+
+/** Asks for the current password before a security change, and shows the server's refusal inline. */
+function PasswordConfirmModal({ title, message, confirmLabel, danger, onConfirm, onClose }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(e) {
+    e.preventDefault();
+    if (!password) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onConfirm(password);
+      onClose();
+    } catch (err) {
+      setError(err?.message || "That did not work. Please try again.");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={title} onClose={onClose}>
+      <form onSubmit={submit}>
+        <p className="text-sm text-slate-600 mb-3">{message}</p>
+        <label className="text-xs text-slate-500 block mb-1">Your current password</label>
+        <input type="password" autoFocus autoComplete="current-password" className={inputCls}
+          value={password} onChange={(e) => setPassword(e.target.value)} disabled={busy} />
+        {error && <p className="text-rose-600 text-xs mt-2">{error}</p>}
+        <div className="flex gap-2 mt-4">
+          <button type="button" onClick={onClose} className="flex-1 border border-slate-200 text-slate-600 text-sm py-2 rounded-lg hover:bg-slate-50">Cancel</button>
+          <button type="submit" disabled={busy || !password}
+            className={`flex-1 text-white text-sm font-medium py-2 rounded-lg disabled:opacity-50 ${danger ? "bg-rose-600 hover:bg-rose-700" : "bg-teal-600 hover:bg-teal-700"}`}>
+            {busy ? "Saving…" : confirmLabel}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Turning two-step verification on from Settings: scan, confirm a code, save the backup codes. */
+function MfaSetupModal({ onClose, onDone }) {
+  const [setup, setSetup] = useState(null);
+  const [qr, setQr] = useState("");
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [codes, setCodes] = useState(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    // No challenge token: the signed-in session authorises enrolment from Settings.
+    startMfaEnrollment(undefined)
+      .then(async (s) => {
+        if (cancelled) return;
+        setSetup(s);
+        // Rendered locally: the secret never leaves the browser to become a QR somewhere else.
+        const QRCode = (await import("qrcode")).default;
+        const url = await QRCode.toDataURL(s.otpauth, { width: 200, margin: 1 });
+        if (!cancelled) setQr(url);
+      })
+      .catch((e) => !cancelled && setError(e?.message || "Could not start setup."));
+    return () => { cancelled = true; };
+  }, []);
+
+  async function confirm() {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await confirmMfaEnrollment(undefined, code.trim(), false);
+      setCodes(res.backupCodes || []);
+    } catch (err) {
+      setError(err?.message || "That code is not valid.");
+      setCode("");
+    }
+    setBusy(false);
+  }
+
+  // Backup codes are shown once and never again, so closing is gated on acknowledging them.
+  if (codes) {
+    return (
+      <Modal title="Save your backup codes" onClose={onDone}>
+        <p className="text-sm text-slate-600 mb-3">Two-step verification is now enabled. These codes are shown once.</p>
+        <div className="grid grid-cols-2 gap-1.5 bg-slate-50 border border-slate-200 rounded-lg p-3 font-mono text-sm text-slate-700">
+          {codes.map((c) => <div key={c} className="text-center py-0.5">{c}</div>)}
+        </div>
+        <p className="text-xs text-slate-500 mt-3">Each code signs you in once if you lose your phone.</p>
+        <button onClick={() => { navigator.clipboard?.writeText(codes.join("\n")); setCopied(true); }}
+          className="w-full mt-3 border border-slate-300 text-slate-700 text-sm py-2 rounded-lg hover:bg-slate-50">
+          {copied ? "Copied" : "Copy codes"}
+        </button>
+        <button onClick={onDone} className="w-full mt-2 bg-teal-600 text-white text-sm font-medium py-2 rounded-lg hover:bg-teal-700">
+          I&apos;ve saved them — done
+        </button>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal title="Enable two-step verification" onClose={onClose}>
+      <ol className="text-xs text-slate-500 space-y-1 mb-3 list-decimal list-inside">
+        <li>Install Google Authenticator, Authy, 1Password or Microsoft Authenticator.</li>
+        <li>Scan this code with it.</li>
+        <li>Enter the 6-digit code it shows.</li>
+      </ol>
+      <div className="flex justify-center mb-3">
+        {qr
+          ? <img src={qr} alt="Authenticator setup QR code" className="border border-slate-200 rounded-lg" />
+          : <div className="w-[200px] h-[200px] bg-slate-100 rounded-lg animate-pulse" />}
+      </div>
+      {setup && (
+        <details className="mb-3">
+          <summary className="text-xs text-teal-700 cursor-pointer">Can&apos;t scan? Enter the key manually</summary>
+          <code className="block mt-2 text-xs bg-slate-50 border border-slate-200 rounded px-2 py-1.5 break-all text-slate-700">{setup.secret}</code>
+        </details>
+      )}
+      <label className="text-xs text-slate-500 block mb-2 text-center">Enter the 6-digit code</label>
+      <CodeInput value={code} onChange={setCode} onComplete={() => {}} disabled={busy || !setup} />
+      {error && <p className="text-rose-600 text-xs mt-3 text-center">{error}</p>}
+      <button onClick={confirm} disabled={busy || code.length !== 6 || !setup}
+        className="w-full mt-4 bg-teal-600 text-white text-sm font-medium py-2 rounded-lg hover:bg-teal-700 disabled:opacity-50">
+        {busy ? "Verifying…" : "Enable two-step verification"}
+      </button>
+    </Modal>
   );
 }
 
