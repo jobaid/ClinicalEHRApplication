@@ -85,14 +85,22 @@ done
 ok "ports $WEB_PORT_NUM (web) and $API_PORT_NUM (api) available"
 
 dc up -d --build
-echo "  waiting for the API..."
+echo "  waiting for the API (up to 2 minutes)..."
 for i in $(seq 1 60); do
-  if curl -fsS -o /dev/null "http://127.0.0.1:$WEB_PORT_NUM/api/health" 2>/dev/null; then break; fi
-  [ "$i" -eq 60 ] && { dc logs --tail 40 api; die "the API did not come up. Logs above."; }
+  # --max-time: without it one hung request stalls this loop indefinitely instead of 2 minutes.
+  if curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$WEB_PORT_NUM/api/health" 2>/dev/null; then break; fi
+  # Progress every 20s, so a slow start is distinguishable from a crash loop.
+  [ $((i % 10)) -eq 0 ] && dc ps --format '    {{.Service}}: {{.Status}}' 2>/dev/null || true
+  if [ "$i" -eq 60 ]; then
+    dc ps
+    echo "  ---- api logs ----";  dc logs --tail 40 api
+    echo "  ---- web logs ----";  dc logs --tail 15 web
+    die "the API did not come up. Status and logs above."
+  fi
   sleep 2
 done
 ok "web answering on 127.0.0.1:$WEB_PORT_NUM"
-curl -fsS -o /dev/null "http://127.0.0.1:$API_PORT_NUM/api/health" 2>/dev/null \
+curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$API_PORT_NUM/api/health" 2>/dev/null \
   && ok "api answering on 127.0.0.1:$API_PORT_NUM" \
   || warn "api not answering directly on 127.0.0.1:$API_PORT_NUM (the app still works through the web port)"
 
