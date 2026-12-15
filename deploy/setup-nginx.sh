@@ -3,19 +3,30 @@
 # Puts nginx + a Let's Encrypt certificate in front of the application on a plain Ubuntu server -
 # no control panel involved.
 #
-#   sudo DOMAIN=2set.com EMAIL=you@example.com bash deploy/setup-nginx.sh
+#   sudo DOMAIN=my.2set.com UPSTREAM=127.0.0.1:8040 EMAIL=you@example.com CLOUDFLARE=1 \
+#        bash deploy/setup-nginx.sh
 #
-# Run it AFTER the stack is up and answering on 127.0.0.1:8080 (deploy/setup-server.sh does that).
-# Safe to re-run: it rewrites its own site file, never touches other sites, and certbot will
-# simply report the certificate is still valid.
+#   DOMAIN      the public hostname (default my.2set.com)
+#   WWW         an extra name, e.g. www.example.com for an apex domain. Empty by default: a
+#               subdomain such as my.2set.com has no www form.
+#   UPSTREAM    where the stack's web container is published (WEB_PORT in .env.docker)
+#   EMAIL       for Let's Encrypt expiry notices. Without it the certificate step is skipped.
+#   CLOUDFLARE  1 if the hostname is proxied through Cloudflare (orange cloud). Restores the real
+#               visitor IP from CF-Connecting-IP, trusting that header ONLY from Cloudflare's ranges.
+#
+# Run it AFTER the stack is up (deploy/setup-server.sh does that). Safe to re-run, and safe on a
+# server that already hosts other sites: it writes one site file of its own and touches no other
+# site, including nginx's default one.
 
 set -euo pipefail
 
-DOMAIN="${DOMAIN:-2set.com}"
-WWW="${WWW:-www.$DOMAIN}"
+DOMAIN="${DOMAIN:-my.2set.com}"
+WWW="${WWW:-}"
 EMAIL="${EMAIL:-}"
-UPSTREAM="${UPSTREAM:-127.0.0.1:8080}"
-SITE="/etc/nginx/sites-available/medbill"
+UPSTREAM="${UPSTREAM:-127.0.0.1:8040}"
+CLOUDFLARE="${CLOUDFLARE:-0}"
+SITE_NAME="billing-$DOMAIN"
+SITE="/etc/nginx/sites-available/$SITE_NAME"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$*"; }
@@ -23,6 +34,8 @@ warn() { printf '  \033[33mwarn\033[0m %s\n' "$*"; }
 die()  { printf '  \033[31mfail\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run this with sudo."
+
+NAMES="$DOMAIN${WWW:+ $WWW}"
 
 # ---------------------------------------------------------------- 1. the app must be up first
 bold "1. Application"
@@ -36,12 +49,15 @@ ok "application answering on $UPSTREAM"
 # message does not say "your DNS is wrong" - it just says the challenge failed.
 bold "2. DNS"
 MYIP="$(curl -fsS --max-time 10 https://api.ipify.org || echo '')"
-for host in "$DOMAIN" "$WWW"; do
+for host in $NAMES; do
   RESOLVED="$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}')"
   if [ -z "$RESOLVED" ]; then
     warn "$host does not resolve yet - certbot will fail for it"
+  elif [ "$CLOUDFLARE" = "1" ]; then
+    # Behind Cloudflare the name resolves to Cloudflare, never to this server - nothing to compare.
+    ok "$host -> $RESOLVED (Cloudflare; make sure its DNS record points at $MYIP)"
   elif [ -n "$MYIP" ] && [ "$RESOLVED" != "$MYIP" ]; then
-    warn "$host resolves to $RESOLVED but this server is $MYIP"
+    warn "$host resolves to $RESOLVED but this server is $MYIP (proxied through Cloudflare? re-run with CLOUDFLARE=1)"
   else
     ok "$host -> $RESOLVED"
   fi
@@ -50,21 +66,40 @@ done
 # ---------------------------------------------------------------- 3. packages
 bold "3. nginx and certbot"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq nginx certbot python3-certbot-nginx >/dev/null
+if ! command -v nginx >/dev/null 2>&1 || ! command -v certbot >/dev/null 2>&1 \
+   || ! dpkg -s python3-certbot-nginx >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq nginx certbot python3-certbot-nginx >/dev/null
+fi
 ok "installed"
 
-# ---------------------------------------------------------------- 4. site
+# ---------------------------------------------------------------- 4. Cloudflare real IP (optional)
+#
+# Behind Cloudflare every request arrives from a Cloudflare address, so audit logs and sign-in
+# records would show Cloudflare instead of the visitor. CF-Connecting-IP carries the real one, but
+# anyone can send that header, so it is believed only from Cloudflare's published ranges. Scoped to
+# this server block: other sites on the machine are unaffected.
+REALIP=""
+if [ "$CLOUDFLARE" = "1" ]; then
+  bold "4. Cloudflare ranges"
+  CF4="$(curl -fsS --max-time 15 https://www.cloudflare.com/ips-v4)" || die "could not download Cloudflare's IPv4 ranges"
+  CF6="$(curl -fsS --max-time 15 https://www.cloudflare.com/ips-v6)" || die "could not download Cloudflare's IPv6 ranges"
+  for net in $CF4 $CF6; do REALIP="$REALIP    set_real_ip_from $net;"$'\n'; done
+  REALIP="$REALIP    real_ip_header CF-Connecting-IP;"
+  ok "$(echo "$CF4 $CF6" | wc -w) Cloudflare ranges trusted for CF-Connecting-IP"
+fi
+
+# ---------------------------------------------------------------- 5. site
 #
 # Written as plain HTTP only. certbot rewrites this file to add the TLS server block and the
 # redirect, copying these proxy settings across - which is why they live in the location block
 # rather than anywhere else.
-bold "4. Site configuration"
+bold "5. Site configuration"
 cat > "$SITE" <<NGINX
 server {
     listen 80;
     listen [::]:80;
-    server_name $DOMAIN $WWW;
+    server_name $NAMES;
 
     # Uploaded insurance cards and ID documents are posted as base64 JSON, which inflates them by
     # about a third. The 1m default rejects a phone photo.
@@ -74,6 +109,8 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+$REALIP
 
     location / {
         proxy_pass http://$UPSTREAM;
@@ -98,44 +135,45 @@ server {
 }
 NGINX
 
-ln -sf "$SITE" /etc/nginx/sites-enabled/medbill
-# Ubuntu's stock welcome page also claims port 80 and would win on a bare hostname.
-rm -f /etc/nginx/sites-enabled/default
+ln -sf "$SITE" "/etc/nginx/sites-enabled/$SITE_NAME"
+# The default site is deliberately left alone: on a shared server it may be serving something, and
+# our explicit server_name wins for $DOMAIN regardless.
 nginx -t || die "nginx rejected the configuration (shown above)."
 systemctl reload nginx
-ok "nginx serving $DOMAIN on port 80"
+ok "nginx serving $NAMES on port 80 -> $UPSTREAM"
 
-# ---------------------------------------------------------------- 5. certificate
-bold "5. HTTPS"
+# ---------------------------------------------------------------- 6. certificate
+bold "6. HTTPS"
+CERT_ARGS=()
+for host in $NAMES; do CERT_ARGS+=(-d "$host"); done
 if [ -z "$EMAIL" ]; then
   warn "no EMAIL set - skipping certbot. Run it yourself when DNS is ready:"
-  echo "    certbot --nginx -d $DOMAIN -d $WWW --agree-tos -m you@example.com --redirect"
+  echo "    certbot --nginx ${CERT_ARGS[*]} --agree-tos -m you@example.com --redirect"
 else
   # --redirect adds the 80 -> 443 redirect. This application carries PHI; plain HTTP would put
   # patient names, dates of birth and SSNs on the wire in clear text.
-  certbot --nginx -d "$DOMAIN" -d "$WWW" --agree-tos -m "$EMAIL" --redirect -n \
-    || die "certbot failed - almost always DNS. Check section 2 above, then re-run."
+  certbot --nginx "${CERT_ARGS[@]}" --agree-tos -m "$EMAIL" --redirect --keep-until-expiring -n \
+    || die "certbot failed - almost always DNS, or Cloudflare forcing HTTPS during the challenge. See deploy/SERVER-2SET.md."
   ok "certificate issued and HTTP redirects to HTTPS"
   systemctl reload nginx
 fi
 
-# ---------------------------------------------------------------- 6. firewall
-bold "6. Firewall"
+# ---------------------------------------------------------------- 7. firewall
+bold "7. Firewall"
 if command -v ufw >/dev/null 2>&1; then
   ufw allow 22/tcp  >/dev/null 2>&1 || true
   ufw allow 80/tcp  >/dev/null 2>&1 || true
   ufw allow 443/tcp >/dev/null 2>&1 || true
-  ok "ufw: 22, 80, 443 allowed (8080 deliberately NOT opened - it is loopback-bound)"
+  ok "ufw: 22, 80, 443 allowed (the app's own ports deliberately NOT opened - they are loopback-bound)"
   warn "ufw is not enabled by this script. Enable it yourself with: ufw enable"
 else
-  warn "ufw not installed - make sure your cloud firewall allows 80 and 443, and NOT 8080"
+  warn "ufw not installed - make sure your cloud firewall allows 80 and 443, and NOT the app's ports"
 fi
 
 bold "Done."
 echo
 echo "  Open https://$DOMAIN"
-echo "  Sign in as your existing admin account; every account is taken through"
-echo "  authenticator enrolment on first sign-in (MFA_ENFORCEMENT=all)."
+echo "  Every account is taken through authenticator enrolment on first sign-in (MFA_ENFORCEMENT=all)."
 echo
 echo "  Check the live feed works: open the app in two tabs, post a payment in one,"
 echo "  and it should appear in the other without refreshing."

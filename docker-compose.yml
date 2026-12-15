@@ -86,8 +86,12 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    # Also unpublished: the browser talks to /api through nginx, so nothing needs port 8080 from
-    # outside. Publish it only if you are pointing a separately hosted frontend at this API.
+    # The browser talks to /api through the web container, so nothing NEEDS this port. It is
+    # published on loopback only (API_PORT, default 127.0.0.1:8041) so the API can be health-checked
+    # from the host, e.g. curl http://127.0.0.1:8041/api/health, without going through nginx.
+    # Keep the 127.0.0.1: prefix - without it the API is reachable from the internet over plain HTTP.
+    ports:
+      - "${API_PORT:-127.0.0.1:8041}:8080"
 
   web:
     build:

@@ -36,10 +36,11 @@ a complete backup — there is no second location to remember.
 Everything below runs on the server, from the directory containing `docker-compose.yml`.
 
 ```bash
-ssh root@34.85.203.81
-ls -d /opt/medbill /opt/medbill/*/ 2>/dev/null | head
-cd <the directory that printed>
+ssh root@85.208.157.177
+cd /opt/billing
 ```
+
+First-time setup of that server (my.2set.com) is in [deploy/SERVER-2SET.md](deploy/SERVER-2SET.md).
 
 ### 1. Record the current state
 
@@ -110,7 +111,7 @@ not belong in the startup path.
 
 ```bash
 docker compose --env-file .env.docker ps
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/api/health     # want 200
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8041/api/health     # want 200 (API_PORT)
 docker compose --env-file .env.docker logs --tail 40 api
 ```
 

@@ -15,8 +15,8 @@
 
 set -euo pipefail
 
-APP_DIR="${APP_DIR:-/opt/medbill}"
-DOMAIN="${DOMAIN:-2set.com}"
+APP_DIR="${APP_DIR:-/opt/billing}"
+DOMAIN="${DOMAIN:-my.2set.com}"
 DUMP="${DUMP:-}"
 
 # Every compose call must carry --env-file: compose re-interpolates docker-compose.yml each
@@ -53,6 +53,13 @@ grep -q '^WEB_PORT=127\.0\.0\.1:' .env.docker \
   || warn "WEB_PORT is not bound to 127.0.0.1 - the stack will be reachable from the internet, bypassing TLS"
 ok "required settings present"
 
+# The host ports the stack publishes. "127.0.0.1:8040" -> address 127.0.0.1, port 8040.
+envval() { grep "^$1=" .env.docker | tail -1 | cut -d= -f2- | tr -d '"'"'"'\r'; }
+WEB_BIND="$(envval WEB_PORT)"; WEB_BIND="${WEB_BIND:-8080}"
+API_BIND="$(envval API_PORT)"; API_BIND="${API_BIND:-127.0.0.1:8041}"
+WEB_PORT_NUM="${WEB_BIND##*:}"
+API_PORT_NUM="${API_BIND##*:}"
+
 # ---------------------------------------------------------------- 2. Docker
 bold "2. Docker"
 if command -v docker >/dev/null 2>&1; then
@@ -67,14 +74,27 @@ ok "compose plugin present"
 
 # ---------------------------------------------------------------- 3. build & start
 bold "3. Build and start"
+# On a shared server another program may already hold the ports. A port held by THIS stack (a
+# re-run) is fine; anything else would make compose fail half-way with a less obvious message.
+for p in "$WEB_PORT_NUM" "$API_PORT_NUM"; do
+  HOLDER="$(ss -ltnpH "sport = :$p" 2>/dev/null | head -1)"
+  if [ -n "$HOLDER" ] && ! echo "$HOLDER" | grep -q docker-proxy; then
+    die "port $p is already in use by another program: $HOLDER"
+  fi
+done
+ok "ports $WEB_PORT_NUM (web) and $API_PORT_NUM (api) available"
+
 dc up -d --build
 echo "  waiting for the API..."
 for i in $(seq 1 60); do
-  if curl -fsS -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then break; fi
+  if curl -fsS -o /dev/null "http://127.0.0.1:$WEB_PORT_NUM/api/health" 2>/dev/null; then break; fi
   [ "$i" -eq 60 ] && { dc logs --tail 40 api; die "the API did not come up. Logs above."; }
   sleep 2
 done
-ok "stack is up and answering on 127.0.0.1:8080"
+ok "web answering on 127.0.0.1:$WEB_PORT_NUM"
+curl -fsS -o /dev/null "http://127.0.0.1:$API_PORT_NUM/api/health" 2>/dev/null \
+  && ok "api answering on 127.0.0.1:$API_PORT_NUM" \
+  || warn "api not answering directly on 127.0.0.1:$API_PORT_NUM (the app still works through the web port)"
 
 # ---------------------------------------------------------------- 4. restore
 bold "4. Database"
@@ -116,15 +136,35 @@ ROWS="$(dc exec -T db psql -U "$DBU" -d "$DBN" -tAc \
 ok "data: $ROWS"
 
 # ---------------------------------------------------------------- 6. what is left
+if ! command -v clpctl >/dev/null 2>&1; then
+  # Plain nginx (no control panel) - e.g. 85.208.157.177. setup-nginx.sh does the rest.
+  bold "Done. One step remains - the public HTTPS front door:"
+  cat <<EOF
+
+    sudo DOMAIN=$DOMAIN UPSTREAM=127.0.0.1:$WEB_PORT_NUM EMAIL=you@example.com \\
+         bash $APP_DIR/deploy/setup-nginx.sh
+
+  Add CLOUDFLARE=1 if $DOMAIN is proxied through Cloudflare (orange cloud).
+
+  Firewall: allow 22, 80, 443. Never $WEB_PORT_NUM or $API_PORT_NUM - they are
+  loopback-bound on purpose, and opening them would bypass TLS.
+
+  First sign-in: every account is sent through authenticator enrolment
+  (MFA_ENFORCEMENT=all). Staff need their phones, and the ten backup codes
+  are shown once.
+
+EOF
+  exit 0
+fi
+
 bold "Done. Three steps remain, and they are in the CloudPanel web interface:"
 cat <<EOF
 
   1. Sites -> Add Site -> Create a Reverse Proxy
        Domain Name        $DOMAIN
-       Reverse Proxy URL  http://127.0.0.1:8080
-     Then Site -> Domains -> add the bare domain too.
+       Reverse Proxy URL  http://127.0.0.1:$WEB_PORT_NUM
 
-  2. Site -> SSL/TLS -> Let's Encrypt, with BOTH names ticked.
+  2. Site -> SSL/TLS -> Let's Encrypt.
 
   3. Site -> Vhost: paste these six lines inside the 'location /' block,
      then run:  nginx -t && systemctl reload nginx
@@ -139,8 +179,8 @@ cat <<EOF
      Without them the live data feed is buffered (the app loads, then never
      updates) and the trusted-device cookie is not marked Secure.
 
-  Firewall: allow 22, 80, 443, 8443 only. Never 8080 - it is loopback-bound
-  on purpose, and opening it would bypass TLS.
+  Firewall: allow 22, 80, 443, 8443 only. Never $WEB_PORT_NUM or $API_PORT_NUM -
+  they are loopback-bound on purpose, and opening them would bypass TLS.
 
   First sign-in: every account is sent through authenticator enrolment
   (MFA_ENFORCEMENT=all). Staff need their phones, and the ten backup codes
