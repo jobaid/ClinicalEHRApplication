@@ -2649,6 +2649,12 @@ export default function ClinicBilling() {
     loadPracticeSettings();
   }
 
+  function handleEmailChanged(email) {
+    const sess = { ...session, email, lastActivity: Date.now() };
+    setSession(sess);
+    if (ownsStoredSession()) persistSession(sess);
+  }
+
   async function handleLogout(reason) {
     // The server writes the audit entry, with the reason, as it ends the session.
     setSession(null);
@@ -2712,7 +2718,7 @@ export default function ClinicBilling() {
   if (!session) return <LoginPage onLogin={handleLogin} />;
   return (
     <ClinicApp
-      session={session} onLogout={() => handleLogout("manual")}
+      session={session} onLogout={() => handleLogout("manual")} onEmailChanged={handleEmailChanged}
       tab={tab} setTab={setTab}
       billingPatientId={billingPatientId} setBillingPatientId={setBillingPatientId}
       billingMode={billingMode} setBillingMode={setBillingMode}
@@ -2722,7 +2728,7 @@ export default function ClinicBilling() {
 }
 
 function ClinicApp({
-  session, onLogout,
+  session, onLogout, onEmailChanged,
   tab, setTab, billingPatientId, setBillingPatientId, billingMode, setBillingMode, clinicalPatientId, setClinicalPatientId,
 }) {
   // Every collection below is a real-time Firestore read (src/firebase/firestoreService.js) —
@@ -3890,6 +3896,7 @@ function ClinicApp({
 
         {tab === "settings" && (
           <SettingsWorkspace
+            onEmailChanged={onEmailChanged}
             isAccountAdmin={isAccountAdmin}
             backupPerms={backupPerms}
             insurancePerms={insurancePerms}
@@ -4139,7 +4146,7 @@ function SettingsWorkspace(props) {
   const {
     isAccountAdmin, backupPerms, insurancePerms,
     batches, session, isBillingOversightRole, myOpenBatch, openBatch, closeBatch,
-    changeMyPassword,
+    changeMyPassword, onEmailChanged,
     userAccounts, auditLogs, addUserAccount, setUserDisabled, changeUserRole, resetUserPassword,
     rolePermissions, saveRolePermissions, allNav,
     insurances, policies, saveInsurance, setInsuranceStatus, deleteInsurance,
@@ -4244,7 +4251,9 @@ function SettingsWorkspace(props) {
           {active === "security" && (
             <SecuritySettings />
           )}
-          {active === "email" && <EmailSettings isAdmin={session?.role === "SUPER_ADMIN"} />}
+          {active === "email" && (
+            <EmailSettings isAdmin={session?.role === "SUPER_ADMIN"} email={session?.email} onEmailChanged={onEmailChanged} />
+          )}
         </div>
       </div>
     </div>
@@ -10537,7 +10546,7 @@ function UserManagement({ users, auditLogs, session, onAddUser, onSetDisabled, o
           </thead>
           <tbody>
             {filtered.map(u => {
-              const isSelf = u.email === session.email;
+              const isSelf = u.id === session.uid;
               return (
                 <tr key={u.id} className="border-b border-slate-100 last:border-0">
                   <td className="px-4 py-2.5 font-medium text-slate-800">{u.name}{isSelf && <span className="text-slate-400 font-normal"> (you)</span>}</td>

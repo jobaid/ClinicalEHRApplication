@@ -55,10 +55,14 @@ export function ForgotPasswordScreen({ initialEmail, onBack }) {
 
   if (sent) {
     return (
-      <Shell title="Check your email">
+      <Shell title="Request sent">
         <p className="text-sm text-slate-600">
-          If <span className="font-medium">{email.trim()}</span> has an account, a link to choose a new password
-          is on its way. It works once and expires in 30 minutes. Check the spam folder too.
+          If <span className="font-medium">{email.trim()}</span> has an account, a reset link is on its way.
+          It works once and expires in 30 minutes.
+        </p>
+        <p className="text-sm text-slate-600 mt-3">
+          <span className="font-medium">Staff:</span> the link goes to your administrator. Let them know you asked.<br />
+          <span className="font-medium">Administrators:</span> it goes to your own email. Check the spam folder too.
         </p>
         <BackLink onClick={onBack} />
       </Shell>
@@ -76,7 +80,7 @@ export function ForgotPasswordScreen({ initialEmail, onBack }) {
   }
   return (
     <Shell title="Forgot your password?">
-      <p className="text-sm text-slate-500 mb-4">Enter the email address you sign in with and we will send you a link.</p>
+      <p className="text-sm text-slate-500 mb-4">Enter the email address you sign in with. Reset links for staff are sent to the administrator.</p>
       <form onSubmit={submit} className="space-y-3">
         <input type="email" required autoFocus autoComplete="username" aria-label="Email address" placeholder="you@example.com"
           className={input} value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -92,7 +96,7 @@ export function ResetPasswordScreen({ token, onDone }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
+  const [done, setDone] = useState(""); // the account whose password was set
   const [error, setError] = useState("");
 
   async function submit(e) {
@@ -102,8 +106,7 @@ export function ResetPasswordScreen({ token, onDone }) {
     setBusy(true);
     setError("");
     try {
-      await resetPasswordWithToken(token, password);
-      setDone(true);
+      setDone(await resetPasswordWithToken(token, password));
     } catch (err) {
       setError(err?.message || "That did not work. Please try again.");
     }
@@ -113,8 +116,10 @@ export function ResetPasswordScreen({ token, onDone }) {
   if (done) {
     return (
       <Shell title="Password changed">
-        <p className="text-sm text-slate-600 mb-4">You have been signed out on every device. Sign in with your new password.</p>
-        <button onClick={onDone} className={primary}>Go to sign in</button>
+        <p className="text-sm text-slate-600 mb-4">
+          <span className="font-medium">{done}</span> can now sign in with the new password, and has been signed out on every device.
+        </p>
+        <button onClick={onDone} className={primary}>Continue</button>
       </Shell>
     );
   }

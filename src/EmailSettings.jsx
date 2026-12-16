@@ -5,6 +5,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "./firebase/apiClient";
+import { changeOwnEmail } from "./firebase/authService";
 
 const input = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500";
 const primary = "text-sm rounded-lg px-4 py-2 bg-teal-600 text-white font-medium hover:bg-teal-700 disabled:opacity-50";
@@ -172,7 +173,53 @@ const Section = ({ title, intro, children }) => (
 
 const Loading = ({ error }) => <p className={`text-sm ${error ? "text-rose-600" : "text-slate-400"}`}>{error || "Loading…"}</p>;
 
-export default function EmailSettings({ isAdmin }) {
+function AdminEmail({ email, onChanged }) {
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null);
+
+  async function submit(e) {
+    e.preventDefault();
+    if (next.trim().toLowerCase() !== confirm.trim().toLowerCase()) {
+      setMessage({ ok: false, text: "The two email addresses don't match." });
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const saved = await changeOwnEmail(password, next.trim());
+      setNext(""); setConfirm(""); setPassword("");
+      onChanged(saved);
+      setMessage({ ok: true, text: `Saved. Sign in with ${saved} from now on.` });
+    } catch (err) {
+      setMessage({ ok: false, text: err?.message || "That did not work. Please try again." });
+    }
+    setBusy(false);
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-3">
+      <p className="text-sm text-slate-700">Current address: <span className="font-medium">{email}</span></p>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Field label="New email address" hint="Use a mailbox you can open.">
+          <input className={input} type="email" required autoComplete="off" value={next} onChange={(e) => setNext(e.target.value)} />
+        </Field>
+        <Field label="New email address again">
+          <input className={input} type="email" required autoComplete="off" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+        </Field>
+        <Field label="Confirm with your CuraNex password">
+          <input className={input} type="password" required autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        </Field>
+      </div>
+      <button type="submit" disabled={busy} className={primary}>{busy ? "Saving…" : "Change admin email"}</button>
+      <Notice message={message} />
+    </form>
+  );
+}
+
+export default function EmailSettings({ isAdmin, email, onEmailChanged }) {
   const [practice, setPractice, practiceError] = useAccount("/api/admin/mail", !isAdmin);
   const [mine, setMine, mineError] = useAccount("/api/me/mail", false);
   const [policyError, setPolicyError] = useState("");
@@ -189,6 +236,12 @@ export default function EmailSettings({ isAdmin }) {
 
   return (
     <div className="space-y-4">
+      {isAdmin && (
+        <Section title="Admin email"
+          intro="The address you sign in with. Password reset links are sent here: your own, and those of all staff. If there are several Super Admins, each of them receives the staff links.">
+          <AdminEmail email={email} onChanged={onEmailChanged} />
+        </Section>
+      )}
       {isAdmin && (
         <Section title="Practice email account"
           intro="Sends password reset links, and any email from staff who have not set up their own account.">

@@ -30,6 +30,7 @@ import (
 //	PATCH  /api/collections/{name}/{id} merge into a document
 //	DELETE /api/collections/{name}/{id} remove a document
 //	POST   /api/auth/password           change your own password
+//	POST   /api/auth/email              change your own sign-in address (SUPER_ADMIN)
 //	POST   /api/auth/users/{id}/password reset another account's password (SUPER_ADMIN)
 //	POST   /api/batch                   several writes, atomically
 //	GET    /api/stream                  SSE change feed (replaces onSnapshot)
@@ -288,6 +289,7 @@ func main() {
 
 	mux.HandleFunc("POST /api/auth/users", s.requireAuth(s.handleCreateUser))
 	mux.HandleFunc("POST /api/auth/password", s.requireAuth(s.handleChangePassword))
+	mux.HandleFunc("POST /api/auth/email", s.requireAuth(s.handleChangeEmail))
 	mux.HandleFunc("POST /api/auth/users/{id}/password", s.requireAuth(s.handleResetPassword))
 
 	// Multi-factor authentication.

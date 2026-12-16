@@ -111,7 +111,9 @@ password, then delete the `BOOTSTRAP_ADMIN_*` lines from `.env.docker` and run
 **Settings → Email**, fill in **Practice email account**, save, and send a test message. Gmail and
 Yahoo need an *app password*, not the normal one. Nothing has to be changed on the server.
 
-- Reset links go to the address each person signs in with, so it has to be a real mailbox.
+- Reset links go to the admin. A Super Admin's own link goes to the address they sign in with, and
+  links for all other users go to every active Super Admin. That address has to be a real mailbox;
+  change it under **Settings → Email → Admin email**.
 - Links use `APP_URL` from `.env.docker`, or the first entry of `CORS_ORIGINS` when it is blank.
 - The saved mail password is encrypted with a key derived from `JWT_SECRET`. If that value ever
   changes, enter the mail passwords again.

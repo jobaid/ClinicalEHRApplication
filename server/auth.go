@@ -718,6 +718,54 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// handleChangeEmail changes a SUPER_ADMIN's own sign-in address, which is also where password
+// reset links are sent - for that account and for everybody who is not an admin.
+func (s *Server) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	if u.Role != "SUPER_ADMIN" {
+		writeErr(w, http.StatusForbidden, "only an account admin may change their sign-in email")
+		return
+	}
+	if firebaseProjectID() != "" {
+		writeErr(w, http.StatusBadRequest, "sign-in addresses are managed in Firebase on this server")
+		return
+	}
+	var body struct{ CurrentPassword, NewEmail string }
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	email, ok := cleanAddress(body.NewEmail)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "enter a valid email address")
+		return
+	}
+	if !s.confirmPassword(w, r, u, body.CurrentPassword) {
+		return
+	}
+	var taken bool
+	if err := s.db.QueryRow(r.Context(),
+		`SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2)`, email, u.UID).Scan(&taken); err != nil {
+		writeErr(w, http.StatusInternalServerError, "lookup failed")
+		return
+	}
+	if taken {
+		writeErr(w, http.StatusConflict, "that email address is already in use")
+		return
+	}
+	// Links already emailed to the old address stop working with it.
+	if _, err := s.db.Exec(r.Context(), `
+		WITH changed AS (UPDATE users SET email = $2 WHERE id = $1 RETURNING id)
+		UPDATE password_resets SET used_at = now()
+		 WHERE used_at IS NULL AND user_id IN (SELECT id FROM changed)`, u.UID, email); err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not change the email address")
+		return
+	}
+	s.recordLoginAudit(r.Context(), u, "Sign-in email changed from "+u.Email+" to "+email)
+	s.hub.broadcast("users")
+	writeJSON(w, http.StatusOK, map[string]any{"email": email})
+}
+
 // handleResetPassword lets a SUPER_ADMIN set someone else's password, for when the emailed link is
 // not an option: mail is not set up, or the account's address is not a real mailbox.
 func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {

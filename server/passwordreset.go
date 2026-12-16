@@ -16,7 +16,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// "Forgot password?": a single-use link emailed to the address the account signs in with.
+// "Forgot password?": a single-use link. An account admin's goes to the address they sign in with.
+// Everybody else's goes to the account admins, who set the new password or pass the link on: staff
+// sign-in addresses need not be real mailboxes. An admin can set any staff password already, so
+// this hands them nothing new.
 //
 // The request always gets the same answer, whether or not the address has an account, and the work
 // happens in the background, so neither the text nor the timing reveals who has one.
@@ -100,10 +103,12 @@ func (s *Server) sendPasswordReset(ctx context.Context, email string) error {
 	if err != nil {
 		return err
 	}
-	// The address on file, not the one typed into the form.
-	to, ok := cleanAddress(u.Email)
-	if !ok {
-		return fmt.Errorf("account %s has no usable email address", u.UID)
+	recipients, err := s.resetRecipients(ctx, u)
+	if err != nil {
+		return err
+	}
+	if len(recipients) == 0 {
+		return fmt.Errorf("no usable email address to send the link for account %s to", u.UID)
 	}
 	cfg, err := s.practiceMail(ctx)
 	if err != nil {
@@ -123,17 +128,69 @@ func (s *Server) sendPasswordReset(ctx context.Context, email string) error {
 
 	// After the #, so the token is never sent to a web server and cannot end up in its logs.
 	link := s.appURL + "/#reset=" + token
-	body := "Hello" + greetingName(u.Name) + ",\n\n" +
-		"Somebody asked to reset the password for your account. To choose a new one, open this link:\n\n" +
-		link + "\n\n" +
-		fmt.Sprintf("It works once and expires in %d minutes.\n\n", int(passwordResetTTL.Minutes())) +
-		"If this was not you, ignore this message. Your password has not changed.\n"
-	if err := sendMail(ctx, cfg, to, plainMail(cfg.from(), to, "Reset your password", body)); err != nil {
-		s.recordLoginAudit(ctx, u, "Password reset email could not be sent")
-		return fmt.Errorf("sending the reset link: %w", err)
+	subject, body := resetMessage(u, link)
+	var sent []string
+	var failed error
+	for _, to := range recipients {
+		if err := sendMail(ctx, cfg, to, plainMail(cfg.from(), to, subject, body)); err != nil {
+			failed = fmt.Errorf("sending the reset link: %w", err)
+			continue
+		}
+		sent = append(sent, to)
 	}
-	s.recordLoginAudit(ctx, u, "Password reset link emailed")
-	return nil
+	if len(sent) == 0 {
+		s.recordLoginAudit(ctx, u, "Password reset email could not be sent")
+		return failed
+	}
+	s.recordLoginAudit(ctx, u, "Password reset link emailed to "+strings.Join(sent, ", "))
+	return failed
+}
+
+// resetRecipients always reads addresses on file, never the one typed into the form.
+func (s *Server) resetRecipients(ctx context.Context, u authedUser) ([]string, error) {
+	if u.Role == "SUPER_ADMIN" {
+		if to, ok := cleanAddress(u.Email); ok {
+			return []string{to}, nil
+		}
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT email FROM users WHERE role = 'SUPER_ADMIN' AND NOT disabled AND NOT is_demo ORDER BY email`)
+	if err != nil {
+		return nil, err
+	}
+	emails, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range emails {
+		if to, ok := cleanAddress(e); ok {
+			out = append(out, to)
+		}
+	}
+	return out, nil
+}
+
+func resetMessage(u authedUser, link string) (subject, body string) {
+	terms := fmt.Sprintf("It works once and expires in %d minutes.\n\n", int(passwordResetTTL.Minutes()))
+	if u.Role == "SUPER_ADMIN" {
+		return "Reset your password", "Hello" + greetingName(u.Name) + ",\n\n" +
+			"Somebody asked to reset the password for your account. To choose a new one, open this link:\n\n" +
+			link + "\n\n" + terms +
+			"If this was not you, ignore this message. Your password has not changed.\n"
+	}
+	who := u.Email
+	if name := greetingName(u.Name); name != "" {
+		who = name[1:] + " (" + u.Email + ")"
+	}
+	return "Password reset requested for " + u.Email, "Hello,\n\n" +
+		"Somebody asked to reset the password for " + who + ".\n\n" +
+		"Check with them that they asked. Then open this link to set a new password for them, or " +
+		"forward it so they can choose their own:\n\n" +
+		link + "\n\n" + terms +
+		"You can also set their password at any time in Settings, User accounts.\n\n" +
+		"If they did not ask, ignore this message. Their password has not changed.\n"
 }
 
 func greetingName(name string) string {
@@ -182,5 +239,6 @@ func (s *Server) handlePasswordReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordLoginAudit(r.Context(), u, "Password reset by emailed link")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	// Named because the person holding the link may be an admin resetting somebody else's.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "email": u.Email})
 }

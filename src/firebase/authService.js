@@ -166,8 +166,14 @@ export async function requestPasswordReset(email) {
   await api("/api/auth/password/forgot", { method: "POST", body: { email } });
 }
 
+/** Resolves to the sign-in address of the account whose password was set. */
 export async function resetPasswordWithToken(resetToken, newPassword) {
-  await api("/api/auth/password/reset", { method: "POST", body: { token: resetToken, newPassword } });
+  return (await api("/api/auth/password/reset", { method: "POST", body: { token: resetToken, newPassword } })).email;
+}
+
+/** SUPER_ADMIN only: changes your own sign-in address. Resolves to the address as saved. */
+export async function changeOwnEmail(currentPassword, newEmail) {
+  return (await api("/api/auth/email", { method: "POST", body: { currentPassword, newEmail } })).email;
 }
 
 // Firebase called back with the restored user on page load. src/app.jsx does not use this - it
