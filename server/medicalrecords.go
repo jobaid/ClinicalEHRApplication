@@ -410,7 +410,7 @@ func (s *Server) handleMedRecEmail(w http.ResponseWriter, r *http.Request) {
 		// about - but the SMTP error goes to the server log rather than the browser.
 		log.Printf("medical record email via %s failed: %v", cfg.Host, err)
 		s.auditClinical(r.Context(), u, m.PatientID, "Medical record email failed", "medicalRecordFile", m.ID, "", b.To)
-		writeErr(w, http.StatusBadGateway, "the message could not be sent. Check the mail configuration.")
+		writeErr(w, statusUpstreamFailed, "the message could not be sent. Send a test from Settings, Email to see why.")
 		return
 	}
 

@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
+	"net/http"
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
@@ -21,6 +23,11 @@ import (
 // smtp.SendMail is not used because it upgrades to TLS only if the server happens to offer it,
 // cannot speak implicit TLS (port 465), has no timeout, and knows only AUTH PLAIN - which
 // Microsoft 365 does not accept.
+
+// statusUpstreamFailed answers a request that failed because an outside service did. It is not
+// 502 or 504: Cloudflare replaces the body of those with its own error page, so the person never
+// saw the reason.
+const statusUpstreamFailed = http.StatusUnprocessableEntity
 
 type smtpConfig struct {
 	Host, Port, User, Pass string
@@ -58,6 +65,15 @@ func isPublicIP(ip net.IP) bool {
 
 // sendMail delivers one complete message (headers and body) to one recipient.
 func sendMail(ctx context.Context, c smtpConfig, to string, msg []byte) error {
+	// These two ports have a fixed meaning. The wrong pairing only ever hangs or is cut off.
+	if c.Security != "auto" {
+		switch c.Port {
+		case "465":
+			c.Security = "tls"
+		case "587":
+			c.Security = "starttls"
+		}
+	}
 	d := net.Dialer{Timeout: mailDialTimeout}
 	if c.PublicOnly {
 		// Checked on the address actually being dialled, after DNS, so a hostname that resolves to
@@ -188,6 +204,16 @@ func explainMailError(err error) string {
 	var dns *net.DNSError
 	var cert *tls.CertificateVerificationError
 	var timeout net.Error
+	var notTLS tls.RecordHeaderError
+	said := ""
+	if errors.As(err, &reply) {
+		// The provider's own words often name the exact setting to change.
+		said = strings.Join(strings.Fields(strings.ToValidUTF8(reply.Msg, "")), " ")
+		if r := []rune(said); len(r) > 300 {
+			said = string(r[:300])
+		}
+		said = fmt.Sprintf(" The server said: %d %s", reply.Code, said)
+	}
 	switch {
 	case errors.Is(err, errPrivateMailHost):
 		return "that mail server address is not allowed - use your email provider's public server name"
@@ -196,11 +222,15 @@ func explainMailError(err error) string {
 	case errors.As(err, &cert):
 		return "the mail server's security certificate is not valid for that server name"
 	case errors.As(err, &reply) && (reply.Code == 535 || reply.Code == 534 || reply.Code == 530):
-		return "the mail server refused the username or password. Gmail, Microsoft and others need an app password here, not your normal one"
+		return "the mail server refused the username or password. Gmail, Microsoft and others need an app password here, not your normal one." + said
 	case errors.As(err, &reply):
-		return fmt.Sprintf("the mail server refused the message: %d %s", reply.Code, strings.ToValidUTF8(reply.Msg, ""))
+		return "the mail server refused the message." + said
 	case errors.As(err, &timeout) && timeout.Timeout():
 		return "the mail server did not answer - check the server and port, and that the hosting provider allows outgoing mail"
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "could not connect to the mail server - check the server and port, and that the hosting provider allows outgoing mail"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &notTLS):
+		return "the mail server closed the connection - check that the encryption setting matches the port"
 	}
 	return "could not send through that mail server: " + err.Error()
 }

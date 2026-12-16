@@ -132,7 +132,7 @@ func (s *Server) handleLabExtract(w http.ResponseWriter, r *http.Request) {
 
 	extraction, err := callAnthropicLabExtract(r.Context(), text, apiKey)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "the language model could not extract this report: "+err.Error())
+		writeErr(w, statusUpstreamFailed, "the language model could not extract this report: "+err.Error())
 		return
 	}
 

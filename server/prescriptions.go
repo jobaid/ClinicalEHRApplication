@@ -531,7 +531,7 @@ func (s *Server) handleRxSend(w http.ResponseWriter, r *http.Request) {
 		s.rxHistory(r, u, x.ID, x.Status, RxFailed, clip(sendErr.Error(), 400))
 		s.auditClinical(r.Context(), u, x.PatientID, "Prescription transmission failed", "prescription", x.ID, x.Status, RxFailed)
 
-		status := http.StatusBadGateway
+		status := statusUpstreamFailed
 		if errors.Is(sendErr, ErrNoProvider) || errors.Is(sendErr, ErrControlled) {
 			status = http.StatusServiceUnavailable
 		}
@@ -574,7 +574,7 @@ func (s *Server) handleRxCancel(w http.ResponseWriter, r *http.Request) {
 	if x.TransmissionRef != "" {
 		provider := eprescribingProvider()
 		if _, err := provider.Cancel(r.Context(), x.TransmissionRef, b.Reason); err != nil {
-			writeErr(w, http.StatusBadGateway,
+			writeErr(w, statusUpstreamFailed,
 				"this prescription was transmitted and the cancellation could not be sent to the pharmacy: "+err.Error())
 			return
 		}

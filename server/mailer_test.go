@@ -186,8 +186,21 @@ func TestSendMailRejectsUntrustedCertificate(t *testing.T) {
 func TestMailLoginFailureIsExplained(t *testing.T) {
 	f := fakeSMTP{startTLS: true, auth: "PLAIN", rejectAuth: true}
 	f.start(t)
-	if err := f.send("starttls"); err == nil || !strings.Contains(explainMailError(err), "app password") {
-		t.Fatalf("err = %v", err)
+	err := f.send("starttls")
+	if err == nil {
+		t.Fatal("sent with a refused password")
+	}
+	for _, want := range []string{"app password", "535", "bad credentials"} {
+		if got := explainMailError(err); !strings.Contains(got, want) {
+			t.Errorf("%q does not mention %q", got, want)
+		}
+	}
+}
+
+// Cloudflare swaps the body of these for its own page, which hid every explanation above.
+func TestUpstreamFailureStatusSurvivesCloudflare(t *testing.T) {
+	if s := statusUpstreamFailed; s >= 500 {
+		t.Errorf("status %d hides the reason behind a proxy error page", s)
 	}
 }
 

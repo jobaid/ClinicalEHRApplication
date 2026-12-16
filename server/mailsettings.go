@@ -330,7 +330,7 @@ func (s *Server) handleMailTest(w http.ResponseWriter, r *http.Request) {
 		"This is a test message. If you are reading it, outgoing email is working.\n")
 	if err := sendMail(r.Context(), cfg, to, msg); err != nil {
 		log.Printf("mail test via %s failed: %v", cfg.Host, err)
-		writeErr(w, http.StatusBadGateway, explainMailError(err))
+		writeErr(w, statusUpstreamFailed, explainMailError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "to": to})
