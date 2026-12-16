@@ -35,13 +35,17 @@ export function refetch(name) {
     e.pending = true;
     return e.inflight;
   }
-  e.inflight = api(`/api/collections/${name}`)
+  // clearAll() detaches a request by dropping it from `inflight`. Its answer belongs to a session
+  // that has ended, so it must not reach whoever signs in next.
+  const request = api(`/api/collections/${name}`)
     .then((docs) => {
+      if (e.inflight !== request) return;
       e.data = Array.isArray(docs) ? docs : [];
       e.loading = false;
       emit(e);
     })
     .catch((err) => {
+      if (e.inflight !== request) return;
       // A failed read leaves the previous data in place rather than blanking the UI; the app
       // treats "loaded but empty" as real data, so blanking would look like deletion.
       e.loading = false;
@@ -54,13 +58,15 @@ export function refetch(name) {
       emit(e);
     })
     .finally(() => {
+      if (e.inflight !== request) return;
       e.inflight = null;
       if (e.pending) {
         e.pending = false;
         refetch(name);
       }
     });
-  return e.inflight;
+  e.inflight = request;
+  return request;
 }
 
 export function getCache(name) {
@@ -86,6 +92,8 @@ export function clearAll() {
   caches.forEach((e) => {
     e.data = [];
     e.loading = true;
+    e.inflight = null;
+    e.pending = false;
     emit(e);
   });
 }
@@ -139,7 +147,14 @@ export function openStream() {
 
 // Reopen the feed whenever the session changes: a fresh sign-in needs a stream, a sign-out must
 // drop it so the server stops pushing to a client that is no longer authorised.
+//
+// Cached records go with the session, however it ended. They belong to the person who loaded them,
+// and an empty list left by a refused request would make the next sign-in look like an account
+// with no profile. A token swapped within a session (a password change) keeps them.
+let signedIn = !!getToken();
 onTokenChange((next) => {
+  if (!next || !signedIn) clearAll();
+  signedIn = !!next;
   if (next) openStream();
   else closeStream();
 });

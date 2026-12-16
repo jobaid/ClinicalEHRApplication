@@ -9,9 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"mime"
 	"net/http"
-	"net/smtp"
-	"os"
 	"strings"
 	"time"
 )
@@ -345,35 +345,15 @@ func (s *Server) handleMedRecDelete(w http.ResponseWriter, r *http.Request) {
 
 // ---------- email ----------
 
-type smtpConfig struct {
-	Host, Port, User, Pass, From string
-}
-
-// loadSMTP reads the mail settings. Absent configuration disables emailing entirely.
-//
-// Nothing is defaulted and no credential appears in this file. The frontend never sees any of
-// it - section 12 requires the send to happen on the backend - and an operator who has not
-// deliberately configured mail gets a feature that refuses to run rather than one that silently
-// fails or, worse, sends patient information somewhere unintended.
-func loadSMTP() (smtpConfig, bool) {
-	c := smtpConfig{
-		Host: strings.TrimSpace(os.Getenv("SMTP_HOST")),
-		Port: env("SMTP_PORT", "587"),
-		User: strings.TrimSpace(os.Getenv("SMTP_USER")),
-		Pass: os.Getenv("SMTP_PASSWORD"),
-		From: strings.TrimSpace(os.Getenv("SMTP_FROM")),
-	}
-	if c.Host == "" || c.From == "" {
-		return smtpConfig{}, false
-	}
-	return c, true
-}
-
 // GET /api/email/status - lets the interface disable the button honestly rather than offering
-// a send that will fail.
+// a send that will fail, and show which address the message will come from.
 func (s *Server) handleEmailStatus(w http.ResponseWriter, r *http.Request) {
-	_, ok := loadSMTP()
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": ok})
+	cfg, err := s.mailFor(r.Context(), userFrom(r.Context()))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "reason": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "from": cfg.From})
 }
 
 // POST /api/patients/{id}/records/{recordId}/email
@@ -389,18 +369,17 @@ func (s *Server) handleMedRecEmail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	b.To = strings.TrimSpace(b.To)
-	if !strings.Contains(b.To, "@") || strings.ContainsAny(b.To, "\r\n") {
-		// Rejecting CR and LF is not cosmetic: a newline in a header is how an attacker injects
-		// extra recipients or headers into the message being sent.
+	// One bare address. A newline here is how an attacker would add recipients or headers.
+	to, valid := cleanAddress(b.To)
+	b.To = to
+	if !valid {
 		writeErr(w, http.StatusBadRequest, "a valid recipient address is required")
 		return
 	}
 
-	cfg, ok := loadSMTP()
-	if !ok {
-		writeErr(w, http.StatusServiceUnavailable,
-			"email is not configured on this server. Set SMTP_HOST, SMTP_FROM and credentials to enable it.")
+	cfg, err := s.mailFor(r.Context(), u)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 
@@ -424,15 +403,12 @@ func (s *Server) handleMedRecEmail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "the stored file could not be decoded")
 		return
 	}
-	body := buildRecordEmail(cfg.From, b.To, subject, b.Message, m, patientName, data[idx+1:])
+	body := buildRecordEmail(cfg.from(), b.To, mime.QEncoding.Encode("utf-8", subject), b.Message, m, patientName, data[idx+1:])
 
-	var auth smtp.Auth
-	if cfg.User != "" {
-		auth = smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
-	}
-	if err := smtp.SendMail(cfg.Host+":"+cfg.Port, auth, cfg.From, []string{b.To}, body); err != nil {
+	if err := sendMail(r.Context(), cfg, b.To, body); err != nil {
 		// The recipient is recorded even on failure - an attempted disclosure is worth knowing
-		// about - but the SMTP error is not echoed to the browser, since it can leak internals.
+		// about - but the SMTP error goes to the server log rather than the browser.
+		log.Printf("medical record email via %s failed: %v", cfg.Host, err)
 		s.auditClinical(r.Context(), u, m.PatientID, "Medical record email failed", "medicalRecordFile", m.ID, "", b.To)
 		writeErr(w, http.StatusBadGateway, "the message could not be sent. Check the mail configuration.")
 		return

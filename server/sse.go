@@ -75,6 +75,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	// Keep-alive comments stop idle proxies from dropping the connection.
 	ping := time.NewTicker(25 * time.Second)
+	session := userFrom(r.Context()).SessionID
 	defer ping.Stop()
 
 	for {
@@ -88,6 +89,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "event: change\ndata: {\"collection\":%q}\n\n", collection)
 			flusher.Flush()
 		case <-ping.C:
+			// A stream outlives the check made when it opened, so it has to notice a sign-out.
+			if !s.sessionLive(r.Context(), session) {
+				return
+			}
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		}

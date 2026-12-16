@@ -57,20 +57,42 @@ export function getToken() {
   return token;
 }
 
+/** Whether the sign-in saved in this browser is the one this tab is using. */
+export function ownsStoredSession() {
+  return token !== null && readStoredToken() === token;
+}
+
+export function hasStoredSession() {
+  return !!readStoredToken();
+}
+
 export function setToken(next, { persist = true } = {}) {
+  const previous = token;
   token = next;
   try {
-    // Always clear BOTH, then write to the one chosen. Leaving a stale copy in the other store is
-    // how a "do not remember me" sign-in comes back to life after the browser restarts.
-    localStorage.removeItem(TOKEN_KEY);
-    sessionStorage.removeItem(TOKEN_KEY);
     if (next) {
+      // Always clear BOTH, then write to the one chosen. Leaving a stale copy in the other store
+      // is how a "do not remember me" sign-in comes back to life after the browser restarts.
+      localStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(TOKEN_KEY);
       (persist ? localStorage : sessionStorage).setItem(TOKEN_KEY, next);
+    } else {
+      // Only what this tab was using: another tab may have signed in again since.
+      for (const store of [localStorage, sessionStorage]) {
+        if (store.getItem(TOKEN_KEY) === previous) store.removeItem(TOKEN_KEY);
+      }
     }
   } catch {
     // Non-persistent session is still usable for this tab.
   }
   tokenListeners.forEach((fn) => fn(next));
+}
+
+/** Swaps the token for a new one in the same session, keeping the Remember Me choice. */
+export function replaceToken(next) {
+  let persist = true;
+  try { persist = sessionStorage.getItem(TOKEN_KEY) === null; } catch { /* storage unavailable */ }
+  setToken(next, { persist });
 }
 
 // Lets the collection store reopen its change-feed when the session changes.
@@ -154,7 +176,9 @@ export async function api(path, { method = "GET", body, signal, authToken } = {}
     } catch {
       // Non-JSON error body; keep the status line.
     }
-    if (res.status === 401) expireSession();
+    // Only when it was the CURRENT session that was refused. A late answer about an earlier one,
+    // or about a sign-in challenge, says nothing about the session in use now.
+    if (res.status === 401 && (tokenProvider ? authToken === undefined : bearer === token)) expireSession();
     throw new ApiError(res.status, message, body);
   }
   if (res.status === 204) return null;

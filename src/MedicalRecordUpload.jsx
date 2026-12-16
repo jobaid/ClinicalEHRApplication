@@ -362,13 +362,16 @@ function EmailModal({ patientId, record, patientName, onClose }) {
   const [error, setError] = useState("");
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [enabled, setEnabled] = useState(null);
+  // null until known; then { enabled, from, reason }.
+  const [mail, setMail] = useState(null);
+  const enabled = mail ? !!mail.enabled : null;
+  const reason = mail?.reason;
 
   useEffect(() => {
     let live = true;
     api("/api/email/status")
-      .then((d) => live && setEnabled(!!d.enabled))
-      .catch(() => live && setEnabled(false));
+      .then((d) => live && setMail(d))
+      .catch((e) => live && setMail({ enabled: false, reason: e?.message }));
     return () => { live = false; };
   }, []);
 
@@ -402,9 +405,7 @@ function EmailModal({ patientId, record, patientName, onClose }) {
           ) : enabled === false ? (
             <>
               <p className="text-sm text-slate-600">
-                Email is not configured on this server, so nothing can be sent. An administrator
-                needs to set <code className="text-xs">SMTP_HOST</code>, <code className="text-xs">SMTP_FROM</code> and
-                credentials before this works.
+                Nothing can be sent yet: {reason || "email is not set up"}.
               </p>
               <div className="flex justify-end mt-4"><button onClick={onClose} className="text-sm px-3 py-2 text-slate-600 hover:bg-slate-50 rounded-lg">Close</button></div>
             </>
@@ -416,6 +417,7 @@ function EmailModal({ patientId, record, patientName, onClose }) {
               <div className="border border-amber-200 bg-amber-50 rounded-lg p-3 space-y-1 mb-4 text-sm">
                 <div><span className="text-slate-500">Patient:</span> <span className="text-slate-900 font-medium">{patientName}</span></div>
                 <div><span className="text-slate-500">Record:</span> <span className="text-slate-900 font-medium">{record.recordName}</span></div>
+                <div><span className="text-slate-500">Sent from:</span> <span className="text-slate-900 font-medium">{mail?.from}</span></div>
                 <div><span className="text-slate-500">Recipient:</span> <span className="text-slate-900 font-medium">{to}</span></div>
               </div>
               {error && <p className="text-sm text-rose-700 mb-3">{error}</p>}

@@ -105,6 +105,21 @@ Open https://my.2set.com, sign in with the bootstrap admin, enrol an authenticat
 password, then delete the `BOOTSTRAP_ADMIN_*` lines from `.env.docker` and run
 `docker compose --env-file .env.docker up -d`.
 
+## 6. Outgoing email
+
+"Forgot password?" and emailed patient records need a mail account. Sign in as a Super Admin, open
+**Settings → Email**, fill in **Practice email account**, save, and send a test message. Gmail and
+Yahoo need an *app password*, not the normal one. Nothing has to be changed on the server.
+
+- Reset links go to the address each person signs in with, so it has to be a real mailbox.
+- Links use `APP_URL` from `.env.docker`, or the first entry of `CORS_ORIGINS` when it is blank.
+- The saved mail password is encrypted with a key derived from `JWT_SECRET`. If that value ever
+  changes, enter the mail passwords again.
+- Some hosting companies block outgoing mail ports. If the test message times out, ask the host to
+  open 587.
+
+Sessions end after `SESSION_IDLE_MINUTES` (30) without activity.
+
 ## Updating later
 
 See [DEPLOYMENT.md](../DEPLOYMENT.md). In short, from `/opt/billing`: back up, `git pull`,

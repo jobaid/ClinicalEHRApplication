@@ -56,6 +56,9 @@ type Server struct {
 	// access does not throw away everyone else's cached answer.
 	userPermMu    sync.RWMutex
 	userPermCache map[string]permSet
+
+	// Public address of the application, for links in emails. See publicURL.
+	appURL string
 }
 
 // ---------- Configuration and its production guardrails ----------
@@ -235,6 +238,7 @@ func main() {
 		db:         pool,
 		hub:        newHub(),
 		jwtSecret:  []byte(secret),
+		appURL:     publicURL(origins),
 		hashConfig: loadHashConfig(env("FIREBASE_HASH_CONFIG", "server/firebase-hash-config.json")),
 	}
 
@@ -264,6 +268,24 @@ func main() {
 	// demonstration account, and nothing else. See server/demo.go.
 	mux.HandleFunc("GET /api/auth/demo", s.handleDemoInfo)
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.handleLogout))
+	mux.HandleFunc("POST /api/auth/heartbeat", s.requireAuth(s.handleHeartbeat))
+
+	// Forgotten password. Unauthenticated by nature; see passwordreset.go for what limits them.
+	mux.HandleFunc("GET /api/auth/password/forgot", s.handleForgotStatus)
+	mux.HandleFunc("POST /api/auth/password/forgot", s.handleForgotPassword)
+	mux.HandleFunc("POST /api/auth/password/reset", s.handlePasswordReset)
+
+	// Outgoing mail accounts: the practice's (SUPER_ADMIN only) and each person's own. The same
+	// handlers serve both; mailOwner decides from the path.
+	for _, base := range []string{"/api/admin/mail", "/api/me/mail"} {
+		mux.HandleFunc("GET "+base, s.requireAuth(s.handleMailGet))
+		mux.HandleFunc("PUT "+base, s.requireAuth(s.handleMailSave))
+		mux.HandleFunc("DELETE "+base, s.requireAuth(s.handleMailDelete))
+		mux.HandleFunc("POST "+base+"/test", s.requireAuth(s.handleMailTest))
+	}
+	mux.HandleFunc("PUT /api/admin/mail/policy", s.requireAuth(s.handleMailPolicy))
+
 	mux.HandleFunc("POST /api/auth/users", s.requireAuth(s.handleCreateUser))
 	mux.HandleFunc("POST /api/auth/password", s.requireAuth(s.handleChangePassword))
 	mux.HandleFunc("POST /api/auth/users/{id}/password", s.requireAuth(s.handleResetPassword))
@@ -522,6 +544,14 @@ func main() {
 	if err := s.ensureSecuritySettingsSchema(context.Background()); err != nil {
 		log.Printf("security settings: %v - two-step verification stays required until this is resolved", err)
 	}
+
+	// Sessions, attempt limits, reset links and mail accounts. Fatal, unlike its neighbours:
+	// without these tables every sign-in is refused, and a server nobody can sign in to should say
+	// why. After the step above, because it adds a column to security_settings.
+	if err := s.ensureSessionSecuritySchema(context.Background()); err != nil {
+		log.Fatalf("%v", err)
+	}
+	go s.runAuthCleanup(context.Background())
 
 	// Claims & Billing Settings k/v store and reason-code catalog. Additive, idempotent.
 	if err := s.ensureClaimSettingsSchema(context.Background()); err != nil {

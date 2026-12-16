@@ -4,14 +4,17 @@ import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { signIn, signOutUser, fetchUserProfile, createUserAccount, changeOwnPassword, adminResetPassword,
   verifyMfa, startMfaEnrollment, confirmMfaEnrollment, securityStatus, listTrustedDevices,
-  revokeTrustedDevice, revokeAllTrustedDevices, demoInfo, disableMfa, setMfaPolicy } from "./firebase/authService";
+  revokeTrustedDevice, revokeAllTrustedDevices, demoInfo, disableMfa, setMfaPolicy, heartbeat } from "./firebase/authService";
 import { useFirestoreCollection, setDocument, updateDocument, addDocument, deleteDocument, newBatch, docRef } from "./firebase/firestoreService";
-import { api, apiBlob, onTokenChange, API_BASE, getToken } from "./firebase/apiClient";
+import { api, apiBlob, onTokenChange, API_BASE, getToken, hasStoredSession, ownsStoredSession } from "./firebase/apiClient";
 import DoctorWorkspace from "./DoctorWorkspace";
 import Cms1500Modal from "./Cms1500";
 import ClaimWorkspace from "./ClaimWorkspace";
 import HrArea from "./HrArea";
 import ProfileSettings from "./ProfileSettings";
+import EmailSettings from "./EmailSettings";
+import { ForgotPasswordScreen, ResetPasswordScreen } from "./PasswordReset";
+import { MIN_PASSWORD, passwordProblem } from "./passwordRules";
 import HimWorklist from "./HimWorklist";
 import AntimicrobialReview from "./AntimicrobialReview";
 import { LabWorkspace, RxWorkspace } from "./LabRxWorkspaces";
@@ -33,7 +36,7 @@ import {
   Download, Printer, TrendingDown, TrendingUp,
   Shield, History, IdCard, Ban, Eye, FileText,
   Activity, Pill, ClipboardList, Microscope, FileSignature, AlertTriangle, HeartPulse, UserCog, Bell, Wrench, Paperclip,
-  KeyRound, ShieldCheck, Database, UserRoundCog, LogOut, FlaskConical, UserRound, Loader2,
+  KeyRound, Mail, ShieldCheck, Database, UserRoundCog, LogOut, FlaskConical, UserRound, Loader2,
 } from "lucide-react";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
@@ -2062,6 +2065,7 @@ function LoginPage({ onLogin }) {
   // Set when the API says a second factor is outstanding. The password form below is unchanged;
   // this simply swaps which screen is rendered until verification completes.
   const [mfa, setMfa] = useState(null);
+  const [forgot, setForgot] = useState(false);
 
   // Demo credentials, fetched from the API rather than compiled into this bundle so the page can
   // never advertise a password the server has stopped accepting. {enabled: false} when no demo
@@ -2127,6 +2131,8 @@ function LoginPage({ onLogin }) {
       : <MfaVerifyScreen challenge={mfa.challenge} onCancel={back} remember={remember} onVerified={finishLogin} />;
   }
 
+  if (forgot) return <ForgotPasswordScreen initialEmail={email} onBack={() => setForgot(false)} />;
+
   // One sign-in path, used by both the form and the demo button.
   //
   // The demo button calls exactly this - the same signIn(), the same API, the same session. It
@@ -2144,8 +2150,12 @@ function LoginPage({ onLogin }) {
         return;
       }
       await finishLogin(credential);
-    } catch {
-      setError("Invalid email or password.");
+    } catch (err) {
+      // A wrong password stays generic. "Too many attempts" and "cannot reach the server" are
+      // different problems with different remedies, so those are shown as they are.
+      setError(!err?.status || err.status === 429 || err.status >= 500
+        ? err?.message || "Could not sign in. Please try again."
+        : "Invalid email or password.");
       setLoading(false);
     }
   }
@@ -2229,7 +2239,7 @@ function LoginPage({ onLogin }) {
                   className="rounded border-slate-300 text-teal-600 focus:ring-teal-500" name="remember" />
                 Remember me
               </label>
-              <button type="button" className="text-sm text-teal-700 font-medium hover:underline">Forgot password?</button>
+              <button type="button" onClick={() => setForgot(true)} className="text-sm text-teal-700 font-medium hover:underline">Forgot password?</button>
             </div>
 
             {error && (
@@ -2529,7 +2539,10 @@ const storageAdapter = {
 
 const SESSION_KEY = "clinic_session";
 const NAV_KEY = "clinic_nav";
-const IDLE_LIMIT_MS = 2 * 60 * 30 * 1000; // 2 hours
+// The inactivity limit belongs to the server (SESSION_IDLE_MINUTES), which enforces it too. This is
+// only what applies until the first heartbeat has answered.
+const DEFAULT_IDLE_MINUTES = 30;
+const RESET_HASH = "#reset=";
 const SESSION_WRITE_THROTTLE_MS = 60 * 1000; // don't hammer storage on every click/keystroke
 
 export default function ClinicBilling() {
@@ -2537,6 +2550,22 @@ export default function ClinicBilling() {
   const [checkingSession, setCheckingSession] = useState(true); // avoids a login-page flash on refresh
   const lastActivityRef = useRef(Date.now());
   const lastWriteRef = useRef(0);
+  const idleMsRef = useRef(DEFAULT_IDLE_MINUTES * 60 * 1000);
+
+  // An emailed reset link. Taken out of the address bar straight away, so it is not left in the
+  // history of a shared computer.
+  const [resetToken, setResetToken] = useState("");
+  useEffect(() => {
+    function readLink() {
+      if (!window.location.hash.startsWith(RESET_HASH)) return;
+      setResetToken(window.location.hash.slice(RESET_HASH.length));
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    readLink();
+    // A link pasted into a tab that already has the app open changes the hash without a reload.
+    window.addEventListener("hashchange", readLink);
+    return () => window.removeEventListener("hashchange", readLink);
+  }, []);
 
   // Top-level navigation state lives here (not inside ClinicApp) so it can be persisted
   // and restored on refresh — "keep me where I was," not just "keep me logged in."
@@ -2553,12 +2582,17 @@ export default function ClinicBilling() {
         const raw = await storageAdapter.get(SESSION_KEY);
         if (raw) {
           const saved = JSON.parse(raw);
-          if (saved?.lastActivity && Date.now() - saved.lastActivity < IDLE_LIMIT_MS) {
+          if (!getToken()) {
+            // Signed in without Remember Me, in another tab: that session is not shared with
+            // this one, and the record belongs to the tab that is still using it.
+          } else if (saved?.lastActivity && Date.now() - saved.lastActivity < (saved.idleMinutes || DEFAULT_IDLE_MINUTES) * 60 * 1000) {
             setSession(saved);
             lastActivityRef.current = Date.now();
             loadPracticeSettings();
           } else {
+            // Removing the record alone would leave a working token behind in this browser.
             await storageAdapter.remove(SESSION_KEY);
+            signOutUser("timeout");
           }
         }
       } catch (e) { /* no valid session — show login */ }
@@ -2587,7 +2621,8 @@ export default function ClinicBilling() {
   useEffect(() => onTokenChange((next) => {
     if (!next) {
       setSession(null);
-      storageAdapter.remove(SESSION_KEY);
+      // Left alone when another tab has signed in since: the record is that sign-in's.
+      if (!hasStoredSession()) storageAdapter.remove(SESSION_KEY);
     }
   }), []);
 
@@ -2615,10 +2650,9 @@ export default function ClinicBilling() {
   }
 
   async function handleLogout(reason) {
-    addDocument("loginAudit", { action: reason === "timeout" ? "Session expired (2h inactivity)" : "Logout", user: session?.name, role: session?.role, timestamp: nowIso() });
+    // The server writes the audit entry, with the reason, as it ends the session.
     setSession(null);
-    await signOutUser();
-    await storageAdapter.remove(SESSION_KEY);
+    await signOutUser(reason); // also removes the saved session, through onTokenChange
     // Deliberately keep NAV_KEY on manual logout/timeout so the next login for this browser
     // returns to the same place — only a fresh "start over" would need to clear it.
   }
@@ -2626,20 +2660,38 @@ export default function ClinicBilling() {
   // Track activity (click/keydown/mousemove/scroll) and check idle time every 30s.
   useEffect(() => {
     if (!session) return;
+    const save = () => ownsStoredSession() && persistSession({
+      ...session, lastActivity: lastActivityRef.current, idleMinutes: idleMsRef.current / 60000,
+    });
+    // Also reported to the server, or somebody typing a long note - which makes no other request -
+    // would be signed out in the middle of it. A failure needs no handling: a 401 signs out by
+    // itself, and anything else is retried a minute later.
+    const report = () => heartbeat()
+      .then((minutes) => { if (minutes > 0) idleMsRef.current = minutes * 60 * 1000; })
+      .catch(() => {});
+    report();
     function markActivity() {
       lastActivityRef.current = Date.now();
       if (Date.now() - lastWriteRef.current > SESSION_WRITE_THROTTLE_MS) {
         lastWriteRef.current = Date.now();
-        persistSession({ ...session, lastActivity: lastActivityRef.current });
+        save();
+        report();
       }
+    }
+    // Another tab of the same sign-in may be the one in use, and signing out ends both.
+    async function lastActivityInAnyTab() {
+      try {
+        const saved = JSON.parse((await storageAdapter.get(SESSION_KEY)) || "null");
+        if (saved?.uid === session.uid) return Math.max(lastActivityRef.current, saved.lastActivity || 0);
+      } catch { /* unreadable: this tab's own clock decides */ }
+      return lastActivityRef.current;
     }
     const events = ["click", "keydown", "mousemove", "scroll"];
     events.forEach(ev => window.addEventListener(ev, markActivity, { passive: true }));
 
-    const idleCheck = setInterval(() => {
-      if (Date.now() - lastActivityRef.current >= IDLE_LIMIT_MS) {
-        handleLogout("timeout");
-      }
+    const idleCheck = setInterval(async () => {
+      if (Date.now() - lastActivityRef.current < idleMsRef.current) return;
+      if (Date.now() - (await lastActivityInAnyTab()) >= idleMsRef.current) handleLogout("timeout");
     }, 30 * 1000);
 
     return () => {
@@ -2651,6 +2703,11 @@ export default function ClinicBilling() {
 
   if (checkingSession) {
     return <div className="min-h-[700px] flex items-center justify-center bg-slate-50 text-slate-400 text-sm font-sans">Loading…</div>;
+  }
+  // Before the session check: the link may be opened in a browser that is signed in, and a reset
+  // ends that session as well.
+  if (resetToken) {
+    return <ResetPasswordScreen key={resetToken} token={resetToken} onDone={() => setResetToken("")} />;
   }
   if (!session) return <LoginPage onLogin={handleLogin} />;
   return (
@@ -4109,6 +4166,7 @@ function SettingsWorkspace(props) {
     { key: "batch", label: "Batch management", icon: Landmark, show: true },
     { key: "password", label: "Change password", icon: KeyRound, show: true },
     { key: "security", label: "Security & devices", icon: ShieldCheck, show: true },
+    { key: "email", label: "Email", icon: Mail, show: !session?.isDemo },
   ].filter((s) => s.show);
 
   const [section, setSection] = useState(sections[0]?.key || "");
@@ -4186,6 +4244,7 @@ function SettingsWorkspace(props) {
           {active === "security" && (
             <SecuritySettings />
           )}
+          {active === "email" && <EmailSettings isAdmin={session?.role === "SUPER_ADMIN"} />}
         </div>
       </div>
     </div>
@@ -9551,7 +9610,7 @@ function ChangePasswordForm({ onSubmit, onDone }) {
 
   async function submit() {
     if (!current) { setError("Enter your current password."); return; }
-    if (next.length < 6) { setError("Your new password must be at least 6 characters."); return; }
+    if (passwordProblem(next)) { setError(passwordProblem(next)); return; }
     if (next !== confirm) { setError("The two new passwords don't match."); return; }
     if (next === current) { setError("Your new password must be different from your current one."); return; }
     setError("");
@@ -9560,9 +9619,9 @@ function ChangePasswordForm({ onSubmit, onDone }) {
       await onSubmit(current, next);
       setDone(true);
     } catch (err) {
-      // The server answers 403 when the current password is wrong — the one failure worth
-      // spelling out, since there is nothing the user can do about the others.
-      setError(err?.status === 403 ? "Your current password is not correct." : "Couldn't change your password. Please try again.");
+      setError(err?.status === 403 ? "Your current password is not correct."
+        : [400, 429].includes(err?.status) ? err.message
+        : "Couldn't change your password. Please try again.");
     }
     setSaving(false);
   }
@@ -9571,7 +9630,7 @@ function ChangePasswordForm({ onSubmit, onDone }) {
     return (
       <div>
         <p className="text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 mb-3">
-          Your password has been changed. Your current session stays signed in — the new password applies the next time you log in.
+          Your password has been changed. You stay signed in here; every other device has been signed out.
         </p>
         <button onClick={onDone} className="w-full bg-teal-600 text-white text-sm font-medium py-2 rounded-lg hover:bg-teal-700">Done</button>
       </div>
@@ -9581,7 +9640,7 @@ function ChangePasswordForm({ onSubmit, onDone }) {
   return (
     <div>
       <Field label="Current password"><input type="password" autoComplete="current-password" className={inputCls} value={current} onChange={(e) => setCurrent(e.target.value)} /></Field>
-      <Field label="New password" hint="At least 6 characters."><input type="password" autoComplete="new-password" className={inputCls} value={next} onChange={(e) => setNext(e.target.value)} /></Field>
+      <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}><input type="password" autoComplete="new-password" className={inputCls} value={next} onChange={(e) => setNext(e.target.value)} /></Field>
       <Field label="Confirm new password"><input type="password" autoComplete="new-password" className={inputCls} value={confirm} onChange={(e) => setConfirm(e.target.value)} /></Field>
       {error && <p className="text-rose-600 text-xs mb-2">{error}</p>}
       <button onClick={submit} disabled={saving} className="w-full bg-teal-600 text-white text-sm font-medium py-2 rounded-lg hover:bg-teal-700 disabled:opacity-60">{saving ? "Changing…" : "Change password"}</button>
@@ -10558,7 +10617,7 @@ function ResetPasswordForm({ user, onSubmit, onDone }) {
   const [done, setDone] = useState(false);
 
   async function submit() {
-    if (pw.length < 6) { setError("Password must be at least 6 characters."); return; }
+    if (passwordProblem(pw)) { setError(passwordProblem(pw)); return; }
     if (pw !== confirm) { setError("The two passwords don't match."); return; }
     setError("");
     setSaving(true);
@@ -10585,8 +10644,8 @@ function ResetPasswordForm({ user, onSubmit, onDone }) {
 
   return (
     <div>
-      <p className="text-sm text-slate-500 mb-3">Sets a new password for <span className="font-medium text-slate-700">{user.email}</span>. Any session they already have open stays signed in.</p>
-      <Field label="New password" hint="At least 6 characters."><input type="password" autoComplete="new-password" className={inputCls} value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
+      <p className="text-sm text-slate-500 mb-3">Sets a new password for <span className="font-medium text-slate-700">{user.email}</span>. They will be signed out on every device.</p>
+      <Field label="New password" hint={`At least ${MIN_PASSWORD} characters.`}><input type="password" autoComplete="new-password" className={inputCls} value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
       <Field label="Confirm new password"><input type="password" autoComplete="new-password" className={inputCls} value={confirm} onChange={(e) => setConfirm(e.target.value)} /></Field>
       {error && <p className="text-rose-600 text-xs mb-2">{error}</p>}
       <button onClick={submit} disabled={saving} className="w-full bg-teal-600 text-white text-sm font-medium py-2 rounded-lg hover:bg-teal-700 disabled:opacity-60">{saving ? "Resetting…" : "Reset password"}</button>
@@ -10603,7 +10662,7 @@ function AddUserForm({ onSubmit }) {
   async function submit() {
     if (!form.name.trim()) { setError("Name is required."); return; }
     if (!/^\S+@\S+\.\S+$/.test(form.email)) { setError("Enter a valid email address."); return; }
-    if (form.password.length < 6) { setError("Password must be at least 6 characters."); return; }
+    if (passwordProblem(form.password)) { setError(passwordProblem(form.password)); return; }
     setError("");
     setSaving(true);
     try {
@@ -10618,7 +10677,7 @@ function AddUserForm({ onSubmit }) {
     <div>
       <Field label="Full name"><input className={inputCls} value={form.name} onChange={set("name")} /></Field>
       <Field label="Email"><input type="email" className={inputCls} value={form.email} onChange={set("email")} /></Field>
-      <Field label="Temporary password" hint="At least 6 characters — share this with them directly."><input className={inputCls} value={form.password} onChange={set("password")} /></Field>
+      <Field label="Temporary password" hint={`At least ${MIN_PASSWORD} characters — share this with them directly.`}><input className={inputCls} value={form.password} onChange={set("password")} /></Field>
       <Field label="Role">
         <select className={inputCls} value={form.role} onChange={set("role")}>
           {userRoles.map(r => <option key={r} value={r}>{ROLE_LABELS[r]}</option>)}

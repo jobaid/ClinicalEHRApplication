@@ -66,8 +66,15 @@ func (s *Server) mfaKey() []byte {
 	return mac.Sum(nil)
 }
 
-func (s *Server) encryptSecret(plain string) (string, error) {
-	block, err := aes.NewCipher(s.mfaKey())
+func (s *Server) encryptSecret(plain string) (string, error) { return sealSecret(s.mfaKey(), plain) }
+
+func (s *Server) decryptSecret(encoded string) (string, error) {
+	return openSecret(s.mfaKey(), encoded)
+}
+
+// sealSecret and openSecret are AES-GCM under the given key, for any value stored encrypted.
+func sealSecret(key []byte, plain string) (string, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}
@@ -84,12 +91,12 @@ func (s *Server) encryptSecret(plain string) (string, error) {
 	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte(plain), nil)), nil
 }
 
-func (s *Server) decryptSecret(encoded string) (string, error) {
+func openSecret(key []byte, encoded string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", err
 	}
-	block, err := aes.NewCipher(s.mfaKey())
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}

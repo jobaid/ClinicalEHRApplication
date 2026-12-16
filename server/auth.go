@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -64,9 +65,14 @@ type authedUser struct {
 
 	// Read from users.session_epoch, never from a token.
 	SessionEpoch int
+
+	// The user_sessions row this request came in on, and whether it is a Remember Me session.
+	// Empty outside an authenticated request, and for Firebase sign-ins, which have no row.
+	SessionID string
+	Remember  bool
 }
 
-// How long a session lasts.
+// How long a session lasts at most. Inactivity ends it sooner, remembered or not: see idleMinutes.
 //
 // The short one is a working day plus a margin, which is the right default for a shared clinic
 // machine. The long one applies only when the person ticked Remember Me, and is deliberately
@@ -76,16 +82,14 @@ const (
 	rememberedSessionTTL = 30 * 24 * time.Hour
 )
 
-func (s *Server) issueToken(u authedUser, remember bool) (string, error) {
-	ttl := sessionTTL
-	if remember {
-		ttl = rememberedSessionTTL
-	}
+// signSessionToken signs the token for a session recorded by startSession.
+func (s *Server) signSessionToken(u authedUser, sessionID string, remember bool, expires time.Time) (string, error) {
 	claims := Claims{
-		UID: u.UID, Email: u.Email, Role: u.Role, Epoch: u.SessionEpoch,
+		UID: u.UID, Email: u.Email, Role: u.Role, Epoch: u.SessionEpoch, Remember: remember,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        sessionID,
 			Subject:   u.UID,
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
+			ExpiresAt: jwt.NewNumericDate(expires),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
@@ -114,6 +118,7 @@ func (s *Server) parseToken(tokenStr string) (*Claims, error) {
 func (s *Server) issueChallengeToken(u authedUser, remember bool) (string, error) {
 	claims := Claims{
 		UID: u.UID, Email: u.Email, Role: u.Role, Purpose: mfaChallengeKind, Remember: remember,
+		Epoch: u.SessionEpoch,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   u.UID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(mfaChallengeTTL)),
@@ -164,6 +169,8 @@ func (s *Server) authenticate(ctx context.Context, email, password string) (auth
 		   FROM users WHERE lower(email) = lower($1)`, email).
 		Scan(&uid, &role, &name, &disabled, &algo, &hash, &salt, &isDemo, &epoch)
 	if err != nil {
+		// Spend the same time as a real check, so the delay does not reveal which addresses exist.
+		_ = bcrypt.CompareHashAndPassword(decoyHash(), []byte(password))
 		return authedUser{}, errBadCredentials
 	}
 	if disabled {
@@ -198,6 +205,12 @@ func (s *Server) authenticate(ctx context.Context, email, password string) (auth
 
 // ---------- HTTP handlers ----------
 
+// decoyHash is a hash nothing is checked against for real; see authenticate.
+var decoyHash = sync.OnceValue(func() []byte {
+	h, _ := bcrypt.GenerateFromPassword([]byte(newUID()), bcrypt.DefaultCost)
+	return h
+})
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Email, Password string
@@ -207,12 +220,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
+	attempt, ok := s.beginLoginAttempt(w, r, body.Email)
+	if !ok {
+		return
+	}
 	u, err := s.authenticate(r.Context(), body.Email, body.Password)
 	if err != nil {
 		// Same generic message Firebase gave, so the login screen's copy still fits.
 		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
 	}
+
+	s.loginSucceeded(r.Context(), attempt)
 
 	// The password is correct. What happens next depends on the second factor.
 	state, err := s.mfaStateFor(r.Context(), u.UID)
@@ -311,7 +330,7 @@ func (s *Server) completeLogin(w http.ResponseWriter, r *http.Request, u authedU
 			return
 		}
 	}
-	token, err := s.issueToken(u, remember)
+	token, err := s.startSession(r, u, remember)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not issue session")
 		return
@@ -342,12 +361,16 @@ func (s *Server) userFromChallenge(r *http.Request) (authedUser, *Claims, error)
 	var u authedUser
 	var disabled bool
 	if err := s.db.QueryRow(r.Context(),
-		`SELECT id, email, role, name, disabled, is_demo FROM users WHERE id = $1`, claims.UID).
-		Scan(&u.UID, &u.Email, &u.Role, &u.Name, &disabled, &u.IsDemo); err != nil {
+		`SELECT id, email, role, name, disabled, is_demo, session_epoch FROM users WHERE id = $1`, claims.UID).
+		Scan(&u.UID, &u.Email, &u.Role, &u.Name, &disabled, &u.IsDemo, &u.SessionEpoch); err != nil {
 		return authedUser{}, nil, errors.New("unknown account")
 	}
 	if disabled {
 		return authedUser{}, nil, errors.New("this account has been disabled")
+	}
+	// The password was changed after it was accepted for this challenge.
+	if claims.Epoch != u.SessionEpoch {
+		return authedUser{}, nil, errors.New("the password changed")
 	}
 	return u, claims, nil
 }
@@ -374,12 +397,21 @@ func (s *Server) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Six digits can be guessed, so wrong codes are limited per account, whatever network they
+	// come from. Only somebody who already has the password can use these attempts up.
+	key := "mfa:" + u.UID
+	if !s.allow(w, r, key, "", limitMFA, &u, "Verification paused: too many wrong codes") {
+		return
+	}
+
 	// A 6-digit authenticator code, or one single-use backup code.
 	if !validateTOTP(body.Code, state.Secret) && !s.consumeBackupCode(r.Context(), u.UID, body.Code) {
 		s.recordLoginAudit(r.Context(), u, "MFA code rejected")
 		writeErr(w, http.StatusUnauthorized, "that code is not valid")
 		return
 	}
+
+	s.clearAttempts(r.Context(), key)
 
 	if body.TrustDevice {
 		raw, expires, err := s.issueTrustedDevice(r.Context(), u.UID, r.UserAgent())
@@ -456,7 +488,7 @@ func (s *Server) handleMFAEnrollConfirm(w http.ResponseWriter, r *http.Request) 
 	// alone, so no second token is issued there.
 	resp := map[string]any{"backupCodes": codes}
 	if _, enrolClaims, err := s.userFromChallenge(r); err == nil {
-		if token, err := s.issueToken(u, enrolClaims.Remember); err == nil {
+		if token, err := s.startSession(r, u, enrolClaims.Remember); err == nil {
 			resp["token"] = token
 			resp["user"] = map[string]any{"uid": u.UID, "email": u.Email}
 		}
@@ -471,17 +503,10 @@ func (s *Server) actorFor(r *http.Request) (authedUser, error) {
 		return u, nil
 	}
 	claims, err := s.parseToken(strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")))
-	if err != nil || claims.Purpose != "" {
+	if err != nil {
 		return authedUser{}, errors.New("not authenticated")
 	}
-	var u authedUser
-	var disabled bool
-	if err := s.db.QueryRow(r.Context(),
-		`SELECT id, email, role, name, disabled, is_demo FROM users WHERE id = $1`, claims.UID).
-		Scan(&u.UID, &u.Email, &u.Role, &u.Name, &disabled, &u.IsDemo); err != nil || disabled {
-		return authedUser{}, errors.New("unknown account")
-	}
-	return u, nil
+	return s.sessionUser(r.Context(), claims, true)
 }
 
 // handleMFAStatus reports the signed-in user's own security state, for the Settings screen.
@@ -527,11 +552,7 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if _, err := s.authenticate(r.Context(), u.Email, body.Password); err != nil {
-		// 403, not 401: the browser client treats any 401 as an expired session and signs out, so a
-		// mistyped password would end the session instead of showing this message. Matches
-		// handleChangePassword.
-		writeErr(w, http.StatusForbidden, "that password is not correct")
+	if !s.confirmPassword(w, r, u, body.Password) {
 		return
 	}
 	if s.mfaEnforced(r.Context()) {
@@ -619,8 +640,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if len(body.Password) < 6 {
-		writeErr(w, http.StatusBadRequest, "password must be at least 6 characters")
+	if err := checkNewPassword(body.Password, body.Email); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -671,23 +692,34 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if len(body.NewPassword) < 6 {
-		writeErr(w, http.StatusBadRequest, "password must be at least 6 characters")
+	if err := checkNewPassword(body.NewPassword, u.Email); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.authenticate(r.Context(), u.Email, body.CurrentPassword); err != nil {
-		writeErr(w, http.StatusForbidden, "your current password is not correct")
+	if !s.confirmPassword(w, r, u, body.CurrentPassword) {
 		return
 	}
 	if err := s.setPassword(r.Context(), u.UID, body.NewPassword); err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not change the password")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.recordLoginAudit(r.Context(), u, "Password changed")
+
+	// setPassword ended every session, this one included. The person who just proved they know the
+	// password gets a new one, so only the OTHER devices are signed out.
+	resp := map[string]any{"ok": true}
+	if u.SessionID != "" {
+		s.endSession(r.Context(), u.SessionID, "password changed")
+		u.SessionEpoch++
+		if token, err := s.startSession(r, u, u.Remember); err == nil {
+			resp["token"] = token
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleResetPassword lets a SUPER_ADMIN set someone else's password. This app has no email, so
-// without it a locked-out user could only be recovered with hand-written SQL.
+// handleResetPassword lets a SUPER_ADMIN set someone else's password, for when the emailed link is
+// not an option: mail is not set up, or the account's address is not a real mailbox.
 func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	if u.Role != "SUPER_ADMIN" {
@@ -699,8 +731,8 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if len(body.NewPassword) < 6 {
-		writeErr(w, http.StatusBadRequest, "password must be at least 6 characters")
+	if err := checkNewPassword(body.NewPassword, ""); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	target := r.PathValue("id")
@@ -739,7 +771,16 @@ func (s *Server) setPassword(ctx context.Context, uid, password string) error {
 	if _, err := s.revokeAllTrustedDevices(ctx, uid); err != nil {
 		return err
 	}
-	return nil
+
+	// Any emailed reset link still outstanding dies with the old password, and somebody who had
+	// used up their sign-in attempts can use the new one straight away.
+	if _, err := s.db.Exec(ctx,
+		`UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND used_at IS NULL`, uid); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx,
+		`DELETE FROM auth_throttle WHERE account <> '' AND account = (SELECT lower(email) FROM users WHERE id = $1)`, uid)
+	return err
 }
 
 // ---------- middleware ----------
@@ -795,41 +836,22 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "please sign in again")
 			return
 		}
-		// A challenge token means the password was right and nothing else. It must never reach an
-		// application endpoint, or the second factor becomes decorative.
-		if claims.Purpose != "" {
-			writeErr(w, http.StatusUnauthorized, "verification is not complete")
+		// The event stream reconnects by itself, so it does not count as the person being active.
+		u, err := s.sessionUser(r.Context(), claims, r.URL.Path != "/api/stream")
+		if err != nil {
+			status := http.StatusUnauthorized
+			var refused *authError
+			if errors.As(err, &refused) {
+				status = refused.status
+			}
+			writeErr(w, status, err.Error())
 			return
 		}
-
-		var role, name, email string
-		var disabled, isDemo bool
-		var epoch int
-		if err := s.db.QueryRow(r.Context(),
-			`SELECT role, name, email, disabled, is_demo, session_epoch FROM users WHERE id = $1`, claims.UID).
-			Scan(&role, &name, &email, &disabled, &isDemo, &epoch); err != nil {
-			writeErr(w, http.StatusUnauthorized, "unknown account")
-			return
-		}
-		if disabled {
-			writeErr(w, http.StatusForbidden, "this account has been disabled")
-			return
-		}
-		// The token was issued before this account's sessions were revoked - by a password change,
-		// most often. A remembered session has to end at that point or "remember me" would outlive
-		// the credential it was granted against.
-		if claims.Epoch != epoch {
-			writeErr(w, http.StatusUnauthorized, "your password changed - please sign in again")
-			return
-		}
-
-		u := authedUser{UID: claims.UID, Email: email, Role: role, Name: name,
-			IsDemo: isDemo, SessionEpoch: epoch}
 
 		// IP block enforcement. Applied to every authenticated request when
 		// IP_ACCESS_ENFORCE=true. A SUPER_ADMIN is never blocked so a bad rule cannot lock the
 		// practice out of its own application.
-		if role != "SUPER_ADMIN" && ipAccessEnforce() {
+		if u.Role != "SUPER_ADMIN" && ipAccessEnforce() {
 			ip := clientIP(r)
 			if d := s.evaluateIP(r.Context(), ip); d.Decision == "block" {
 				s.recordAccessEvent(r.Context(), u, ip, r.UserAgent(), r.URL.Path,

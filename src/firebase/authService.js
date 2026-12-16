@@ -9,9 +9,9 @@
 // signs in with the password they already had. The original Firebase implementation is preserved
 // for reference in src/firebase/_legacy-firebase/.
 
-import { api, setToken, getToken, setTokenProvider } from "./apiClient";
+import { api, setToken, replaceToken, getToken, setTokenProvider } from "./apiClient";
 import { firebaseAuthEnabled, firebaseSignIn, firebaseSignOut, firebaseCurrentToken } from "./firebaseAuth";
-import { getCache, refetch, clearAll } from "./collectionStore";
+import { getCache, refetch } from "./collectionStore";
 
 // Resolves to a Firebase-shaped credential: { user: { uid, email } } when sign-in is complete.
 //
@@ -133,11 +133,41 @@ export async function revokeAllTrustedDevices() {
   return api("/api/auth/devices", { method: "DELETE" });
 }
 
-export async function signOutUser() {
+/**
+ * Signs out here and on the server, so the token stops working everywhere.
+ *
+ * This browser is cleared first and unconditionally: signing out has to work with no connection,
+ * and must not be able to wipe the session of somebody who signs in while the request is pending.
+ */
+export async function signOutUser(reason) {
+  const bearer = firebaseAuthEnabled() ? await firebaseCurrentToken().catch(() => null) : getToken();
   setTokenProvider(null);
+  setToken(null); // also closes the change feed and drops the cached records
+  if (bearer) {
+    await api("/api/auth/logout", {
+      method: "POST", authToken: bearer, body: { reason: reason || "" }, signal: AbortSignal.timeout(5000),
+    }).catch(() => { /* offline, or already ended: the inactivity limit ends it on the server */ });
+  }
   if (firebaseAuthEnabled()) await firebaseSignOut();
-  setToken(null); // also closes the change feed
-  clearAll();
+}
+
+/** Tells the server the person is active. Resolves to the inactivity limit, in minutes. */
+export async function heartbeat() {
+  return (await api("/api/auth/heartbeat", { method: "POST" })).idleMinutes;
+}
+
+// ---------- forgotten password ----------
+
+export async function forgotPasswordStatus() {
+  return !!(await api("/api/auth/password/forgot")).enabled;
+}
+
+export async function requestPasswordReset(email) {
+  await api("/api/auth/password/forgot", { method: "POST", body: { email } });
+}
+
+export async function resetPasswordWithToken(resetToken, newPassword) {
+  await api("/api/auth/password/reset", { method: "POST", body: { token: resetToken, newPassword } });
 }
 
 // Firebase called back with the restored user on page load. src/app.jsx does not use this - it
@@ -183,14 +213,15 @@ export async function createUserAccount(email, password) {
 // Changes the signed-in user's own password. The server re-verifies currentPassword before
 // accepting the change, so this cannot be used to take over an unattended session.
 export async function changeOwnPassword(currentPassword, newPassword) {
-  await api("/api/auth/password", {
+  const res = await api("/api/auth/password", {
     method: "POST",
     body: { currentPassword, newPassword },
   });
+  // Every session ended with the old password; this browser is handed a new one to carry on with.
+  if (res.token) replaceToken(res.token);
 }
 
-// SUPER_ADMIN only: sets another account's password. There is no email in this app, so this is
-// the recovery path for someone who is locked out.
+// SUPER_ADMIN only: sets another account's password, for someone who cannot use the emailed link.
 export async function adminResetPassword(uid, newPassword) {
   await api(`/api/auth/users/${uid}/password`, {
     method: "POST",

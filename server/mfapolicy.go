@@ -78,11 +78,7 @@ func (s *Server) handleMFAPolicy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if _, err := s.authenticate(r.Context(), u.Email, body.Password); err != nil {
-		// 403, not 401: the browser client treats any 401 as an expired session and signs out, so a
-		// mistyped password would end the session instead of showing this message. Matches
-		// handleChangePassword.
-		writeErr(w, http.StatusForbidden, "that password is not correct")
+	if !s.confirmPassword(w, r, u, body.Password) {
 		return
 	}
 	if _, err := s.db.Exec(r.Context(),
