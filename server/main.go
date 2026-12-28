@@ -535,6 +535,22 @@ func main() {
 	mux.HandleFunc("PATCH /api/contract-variance/{id}", s.contractWork(s.handleVariancePatch))
 	mux.HandleFunc("POST /api/contract-variance/bulk", s.contractWork(s.handleVarianceBulk))
 
+	// Manual check / EOB posting (manual_posting.go). checkPostingAuth admits the Billing tab and
+	// administrators / managers; the manager-only actions are checked inside each handler.
+	mux.HandleFunc("GET /api/check-postings", s.checkPostingAuth(s.handleCPList))
+	mux.HandleFunc("POST /api/check-postings", s.checkPostingAuth(s.handleCPCreate))
+	mux.HandleFunc("GET /api/check-postings/duplicates", s.checkPostingAuth(s.handleCPDuplicates))
+	mux.HandleFunc("GET /api/check-postings/audit", s.checkPostingAuth(s.handleCPAudit))
+	mux.HandleFunc("GET /api/check-postings/patient-search", s.checkPostingAuth(s.handleCPPatientSearch))
+	mux.HandleFunc("GET /api/check-postings/{id}", s.checkPostingAuth(s.handleCPGet))
+	mux.HandleFunc("PATCH /api/check-postings/{id}", s.checkPostingAuth(s.handleCPPatch))
+	mux.HandleFunc("GET /api/check-postings/{id}/export", s.checkPostingAuth(s.handleCPExport))
+	mux.HandleFunc("POST /api/check-postings/{id}/close", s.checkPostingAuth(s.handleCPClose))
+	mux.HandleFunc("POST /api/check-postings/{id}/reopen", s.checkPostingAuth(s.handleCPReopen))
+	mux.HandleFunc("POST /api/check-postings/{id}/lines", s.checkPostingAuth(s.handleCPPostLine))
+	mux.HandleFunc("PATCH /api/check-postings/{id}/lines/{lineId}", s.checkPostingAuth(s.handleCPEditLine))
+	mux.HandleFunc("POST /api/check-postings/{id}/lines/{lineId}/reverse", s.checkPostingAuth(s.handleCPReverseLine))
+
 	mux.HandleFunc("POST /api/batch", s.requireAuth(s.handleBatch))
 	mux.HandleFunc("GET /api/stream", s.requireAuth(s.handleStream))
 
@@ -595,6 +611,12 @@ func main() {
 	// Contracted rates, bundles and payment variance snapshots. Additive and idempotent.
 	if err := s.ensureContractSchema(context.Background()); err != nil {
 		log.Printf("contract rates: %v - contracted rates and the payment variance check will not work until this is resolved", err)
+	}
+
+	// Manual check / EOB postings. Additive and idempotent; after the contract step because a
+	// posted line is checked against the contracted rates.
+	if err := s.ensureCheckPostingSchema(context.Background()); err != nil {
+		log.Printf("check postings: %v - Manual check posting will not work until this is resolved", err)
 	}
 
 	// Uploaded medical records. Additive and idempotent, same as every other schema step here.

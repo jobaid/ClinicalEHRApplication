@@ -410,6 +410,11 @@ func splitPostings(raw []byte) (postingSplit, error) {
 		if typ == "Debit" {
 			continue
 		}
+		// A line reversed on a manual check posting: its money is already debited, and its
+		// copay / deductible no longer stand either.
+		if p["reversed"] == true {
+			continue
+		}
 
 		// Copay and deductible are patient-responsibility figures reported on the remittance.
 		// They are read regardless of `field` so an EOB posted as an adjustment still reports them.

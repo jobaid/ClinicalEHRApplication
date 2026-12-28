@@ -24,6 +24,8 @@ import WorkforceTodayCard from "./WorkforceTodayCard";
 import { VariancePreviewPanel, EraVarianceSummary, ContractVarianceArea, VarianceBadge, VarianceDetail } from "./ContractVariance";
 import { recordVariance, useVarianceByPatient, primaryVariance, LEDGER_FILTERS, ledgerFilterMatch } from "./contractVarianceUtils";
 import ContractRatesSettings from "./ContractRates";
+import CheckPostingArea from "./CheckPosting";
+import { OPEN_CHECK_POSTING_EVENT, openCheckPosting, isCheckPostingEntry, payerPlan, postingMatches } from "./checkPostingUtils";
 import { normalizeDx } from "./claimService";
 import {
   BACKUP_PERMISSIONS, HIGH_RISK_PERMISSIONS, permissionLabel, permissionHelp, myBackupPermissions,
@@ -2773,6 +2775,20 @@ function ClinicApp({
   const [cptCatalog, lCptCatalog] = useFirestoreCollection("cptCatalog");
   const [physicians, lPhysicians] = useFirestoreCollection("physicians");
   const [insurances, lInsurances] = useFirestoreCollection("insurance");
+  // A "Check #" link on a ledger opens that manual check posting (Billing > Post payments).
+  const [checkPostingNav, setCheckPostingNav] = useState({ id: null, n: 0 });
+  useEffect(() => {
+    function onOpen(e) {
+      const id = e.detail?.id;
+      if (!id) return;
+      setCheckPostingNav((v) => ({ id, n: v.n + 1 }));
+      setTab("billing");
+      setBillingPatientId(null);
+      setBillingMode("post");
+    }
+    window.addEventListener(OPEN_CHECK_POSTING_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_CHECK_POSTING_EVENT, onOpen);
+  }, [setTab, setBillingPatientId, setBillingMode]);
   const [rolePermissions, lRolePermissions] = useFirestoreCollection("rolePermissions");
   // Credit balance pools created by "Credit Balance"-type debits — usable against any patient's charges.
   const [patientCreditBalances, lPatientCreditBalances] = useFirestoreCollection("patientCreditBalances");
@@ -3882,6 +3898,11 @@ function ClinicApp({
             )}
             {billingMode === "post" && (
               <PaymentPosting
+                key={`pp-${checkPostingNav.n}`}
+                checkPostingId={checkPostingNav.id}
+                insurances={insurances}
+                session={session}
+                onOpenLedger={setBillingPatientId}
                 charges={charges}
                 claims={claims}
                 patients={patients}
@@ -6176,8 +6197,11 @@ function BillingSearch({ patients, policies, patientBalance, onSelect }) {
 
 // ---------- Billing: post payments (manual + electronic 835) ----------
 
-function PaymentPosting({ charges, claims, patients, patientById, chargeById, policies, onPostManualLine, onPostERA, onSelectChargeInsurance, onSetSelfPay, onPostingSession, hasOpenBatch }) {
+function PaymentPosting({ charges, claims, patients, patientById, chargeById, policies, onPostManualLine, onPostERA, onSelectChargeInsurance, onSetSelfPay, onPostingSession, hasOpenBatch, insurances, session, checkPostingId, onOpenLedger }) {
   const [mode, setMode] = useState("manual");
+  // Manual post has two ways in: an insurance check / EOB posted across many patients (saved on
+  // the server, resumable), or the original single payment to one claim (card, cash, patient).
+  const [manualKind, setManualKind] = useState("check");
   return (
     <div>
       <h1 className="text-xl font-semibold text-slate-800 mb-1">Post payments</h1>
@@ -6197,7 +6221,19 @@ function PaymentPosting({ charges, claims, patients, patientById, chargeById, po
         </button>
       </div>
 
-      {mode === "manual" && <ManualPosting charges={charges} claims={claims} patients={patients} patientById={patientById} policies={policies} onPostManualLine={onPostManualLine} onSelectChargeInsurance={onSelectChargeInsurance} onSetSelfPay={onSetSelfPay} onPostingSession={onPostingSession} hasOpenBatch={hasOpenBatch} />}
+      {mode === "manual" && (
+        <div className="flex items-center gap-1 mb-4 text-sm">
+          {[["check", "Insurance check / EOB (many patients)"], ["single", "Single payment (card, cash, patient)"]].map(([k, l]) => (
+            <button key={k} onClick={() => setManualKind(k)}
+              className={`px-3 py-1 rounded-full border ${manualKind === k ? "border-teal-600 bg-teal-50 text-teal-800 font-medium" : "border-slate-200 text-slate-500 hover:bg-slate-50"}`}>{l}</button>
+          ))}
+        </div>
+      )}
+      {mode === "manual" && manualKind === "check" && (
+        <CheckPostingArea charges={charges} claims={claims} policies={policies} insurances={insurances || []} session={session}
+          hasOpenBatch={hasOpenBatch} openPostingId={checkPostingId} onOpenLedger={onOpenLedger} />
+      )}
+      {mode === "manual" && manualKind === "single" && <ManualPosting charges={charges} claims={claims} patients={patients} patientById={patientById} policies={policies} onPostManualLine={onPostManualLine} onSelectChargeInsurance={onSelectChargeInsurance} onSetSelfPay={onSetSelfPay} onPostingSession={onPostingSession} hasOpenBatch={hasOpenBatch} />}
       {mode === "electronic" && <ElectronicRemittance charges={charges} claims={claims} patientById={patientById} chargeById={chargeById} onPostERA={onPostERA} onPostingSession={onPostingSession} hasOpenBatch={hasOpenBatch} />}
     </div>
   );
@@ -7990,9 +8026,12 @@ function ClaimLedgerTab({
   const variance = useVarianceByPatient(patientId, postingsKey);
   const [varianceFilter, setVarianceFilter] = useState("all");
   const [varianceOpen, setVarianceOpen] = useState(null);
+  // Find lines by check number or insurance / plan, from the payments posted on them.
+  const [ledgerSearch, setLedgerSearch] = useState("");
 
   const sorted = [...charges].sort((a, b) => b.dos.localeCompare(a.dos));
-  const shown = sorted.filter(c => ledgerFilterMatch(varianceFilter, variance.byCharge[c.id]));
+  const shown = sorted.filter(c => ledgerFilterMatch(varianceFilter, variance.byCharge[c.id]) &&
+    (!ledgerSearch.trim() || (c.postings || []).some(p => postingMatches(p, ledgerSearch)) || payerLabel(c, policies).toLowerCase().includes(ledgerSearch.trim().toLowerCase())));
   const selected = charges.find(c => c.id === selectedId) || sorted[0];
   const hasClaim = (chargeId) => claims.some(cl => cl.chargeId === chargeId);
 
@@ -8028,6 +8067,11 @@ function ClaimLedgerTab({
       <div className="flex items-center justify-between mb-3">
         <h3 className="font-medium text-slate-700">DOS / claim summary</h3>
         <div className="flex items-center gap-2">
+          <div className="relative">
+            <Search size={12} className="absolute left-2 top-2 text-slate-400" />
+            <input value={ledgerSearch} onChange={(e) => setLedgerSearch(e.target.value)} placeholder="Check # or insurance" aria-label="Filter by check number or insurance"
+              className="border border-slate-300 text-slate-700 text-xs pl-6 pr-2 py-1.5 rounded-lg bg-white w-44" />
+          </div>
           {variance.rows.length > 0 && (
             <select value={varianceFilter} onChange={(e) => setVarianceFilter(e.target.value)} aria-label="Filter by contract check"
               className="border border-slate-300 text-slate-700 text-xs px-2 py-1.5 rounded-lg bg-white">
@@ -8097,11 +8141,11 @@ function ClaimLedgerTab({
               );
             })}
             {sorted.length === 0 && <tr><td colSpan={12} className="px-4 py-6 text-center text-slate-400">No charges on file yet.</td></tr>}
-            {sorted.length > 0 && shown.length === 0 && <tr><td colSpan={12} className="px-4 py-6 text-center text-slate-400">No lines match this contract-check filter.</td></tr>}
+            {sorted.length > 0 && shown.length === 0 && <tr><td colSpan={12} className="px-4 py-6 text-center text-slate-400">No lines match {ledgerSearch.trim() ? "this check number / insurance search" : "this contract-check filter"}.</td></tr>}
           </tbody>
         </table>
       </Card>
-      {varianceFilter !== "all" && <p className="text-[11px] text-slate-400 -mt-4 mb-4">The filter hides lines only; the totals below still include every charge.</p>}
+      {(varianceFilter !== "all" || ledgerSearch.trim()) && <p className="text-[11px] text-slate-400 -mt-4 mb-4">The filter hides lines only; the totals below still include every charge.</p>}
       {varianceOpen && (
         <VarianceDetail id={varianceOpen} canWork onChanged={variance.reload} onClose={(next) => setVarianceOpen(next || null)} />
       )}
@@ -8271,8 +8315,14 @@ function PerDosDetails({ charge, claims, policies, hasClaim, onGenerateClaim, on
               <div><span className="text-slate-400 text-xs block">Amount</span>{money(latestPosting.amount)}</div>
               {latestPosting.checkNumber && <div><span className="text-slate-400 text-xs block">Check number</span>{latestPosting.checkNumber}</div>}
               {latestPosting.depositDate && <div><span className="text-slate-400 text-xs block">Deposit date</span>{fmtDate(latestPosting.depositDate)}</div>}
-              {latestPosting.insuranceName && <div><span className="text-slate-400 text-xs block">Insurance</span>{latestPosting.insuranceName}</div>}
-              {latestPosting.reference && <div><span className="text-slate-400 text-xs block">Reference</span>{latestPosting.reference}</div>}
+              {latestPosting.insuranceName && <div><span className="text-slate-400 text-xs block">Insurance</span>{payerPlan(latestPosting.insuranceName, latestPosting.planName)}</div>}
+              {latestPosting.checkDate && <div><span className="text-slate-400 text-xs block">Check date</span>{fmtDate(latestPosting.checkDate)}</div>}
+              {latestPosting.reference && !isCheckPostingEntry(latestPosting) && <div><span className="text-slate-400 text-xs block">Reference</span>{latestPosting.reference}</div>}
+              {isCheckPostingEntry(latestPosting) && (
+                <div><span className="text-slate-400 text-xs block">Posting</span>
+                  <button className="text-teal-700 hover:underline font-mono text-xs" onClick={() => openCheckPosting(latestPosting.checkPostingId)}>{latestPosting.checkPostingRef || "Open posting"}</button>
+                </div>
+              )}
               <div><span className="text-slate-400 text-xs block">Posted by</span>{latestPosting.postedBy}</div>
               <div><span className="text-slate-400 text-xs block">Posted at</span>{fmtDateTime(latestPosting.postedAt)}</div>
             </div>
@@ -8363,7 +8413,10 @@ function PerDosDetails({ charge, claims, policies, hasClaim, onGenerateClaim, on
           <SectionTitle>Posting history</SectionTitle>
           <div className="space-y-1.5 max-h-48 overflow-y-auto">
             {(charge.postings || []).slice().reverse().map(p => {
-              const canDebit = debitablePostings.has(p.type) && remainingDebitable(p) > 0;
+              // A payment from a manual check posting is corrected or reversed on that posting,
+              // so the check's totals stay right; it is not debited from here.
+              const fromCheck = isCheckPostingEntry(p);
+              const canDebit = !fromCheck && debitablePostings.has(p.type) && remainingDebitable(p) > 0;
               return (
                 <div key={p.id} className="border border-slate-100 rounded-lg px-2.5 py-1.5">
                   <div className="flex items-center justify-between text-xs">
@@ -8371,6 +8424,17 @@ function PerDosDetails({ charge, claims, policies, hasClaim, onGenerateClaim, on
                     <span className={`font-medium ${p.type === "Debit" ? "text-rose-600" : "text-emerald-700"}`}>{p.type === "Debit" ? "-" : ""}{money(p.amount)}</span>
                     <span className="text-slate-400">{fmtDate(p.date)}</span>
                   </div>
+                  {fromCheck && (
+                    <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                      {p.insuranceName && <span>{payerPlan(p.insuranceName, p.planName)}</span>}
+                      <span>·</span>
+                      <button className="text-teal-700 hover:underline" title="Open the check posting" onClick={() => openCheckPosting(p.checkPostingId)}>Check #{p.checkNumber}</button>
+                      {p.checkDate && <span>· check date {fmtDate(p.checkDate)}</span>}
+                      <span className="font-mono text-slate-400">{p.checkPostingRef}</span>
+                      {p.postedBy && <span>· {p.postedBy}</span>}
+                      {p.editedAt && <span className="text-amber-700">· corrected {fmtDate(p.editedAt)}</span>}
+                    </div>
+                  )}
                   {canDebit && (
                     <button onClick={() => setDebitTarget(p)} className="mt-1 text-[11px] text-rose-600 border border-rose-200 bg-rose-50 rounded-md px-2 py-0.5 hover:bg-rose-100">
                       Debit {(p.debited || 0) > 0 ? `(${money(remainingDebitable(p))} left)` : ""}

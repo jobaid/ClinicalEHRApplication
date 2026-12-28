@@ -154,6 +154,7 @@ func isAdjustmentPosting(p map[string]any) bool {
 
 type remitData struct {
 	PostingID, PayerName, Date, Reference string
+	InsuranceID, PlanName                 string // named by the posting itself (manual check posting), else empty
 	PaidCents                             int64
 	Allowed                               *int64
 	Ded, Copay, Coins, Adj                int64
@@ -189,6 +190,9 @@ func remitFromPosting(cc chargeCtx, postingID string) (remitData, error) {
 	r := remitData{PostingID: postingID, PayerName: pstr(p, "insuranceName"), Date: postingDate(p),
 		Reference: firstText(pstr(p, "checkNumber"), pstr(p, "reference"))}
 	r.PaidCents = pcents(p, "amount") - pcents(p, "debited")
+	if pstr(p, "checkPostingId") != "" {
+		r.InsuranceID, r.PlanName = pstr(p, "insuranceId"), pstr(p, "planName")
+	}
 	if a := pstr(p, "allowedAmount"); a != "" {
 		if c, ok := parseCents(a); ok && (c != 0 || r.PaidCents == 0) {
 			r.Allowed = &c
@@ -782,6 +786,9 @@ func (s *Server) recordOne(ctx context.Context, line recordLine, source, actor s
 		}
 	}
 	payer := s.resolvePayer(ctx, tx, cc, remit.PayerName, source == "era" || source == "backfill")
+	// A payment from a manual check posting names its plan; that is the plan the check paid
+	// under, even when the patient has more than one plan with this payer.
+	payer = explicitPayer(ctx, tx, remit.InsuranceID, remit.PlanName, payer)
 	c, err := s.compute(ctx, tx, cc, payer, remit)
 	if err != nil {
 		return fail("could not calculate the check")
@@ -1107,7 +1114,10 @@ func (s *Server) recalcGroup(ctx context.Context, seed varianceRow, actor, reaso
 	payer := payerInfo{InsuranceID: seed.InsuranceID, Name: seed.PayerName, Plan: seed.PlanName}
 	// The plan may have been corrected on the patient's policy since; re-resolve it from there.
 	if cc, ok := byID[seed.ChargeID]; ok {
-		if p := s.resolvePayer(ctx, tx, cc, seed.PayerName, true); p.InsuranceID == seed.InsuranceID {
+		if insID, plan, explicit := postingPlan(cc, seed.PostingID); explicit && insID == seed.InsuranceID {
+			// The plan was named on the check posting (and corrected there if it was wrong).
+			payer.Plan = cleanPlan(plan)
+		} else if p := s.resolvePayer(ctx, tx, cc, seed.PayerName, true); p.InsuranceID == seed.InsuranceID {
 			payer = p
 		}
 	}
