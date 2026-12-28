@@ -503,6 +503,38 @@ func main() {
 	mux.HandleFunc("GET /api/hr/employees/{userId}/documents/{docId}/download", s.requirePerm(PermHREmployeeView, s.handleEmployeeDocumentDownload))
 	mux.HandleFunc("DELETE /api/hr/employees/{userId}/documents/{docId}", s.requirePerm(PermHREmployeeManage, s.handleEmployeeDocumentDelete))
 
+	// Contracted rates, bundle rates and the underpayment / overpayment check at payment posting.
+	// Permissions are enforced in each wrapper (contract_rates.go): contractView for anyone with
+	// the Billing, Claims or Reports tab, contractWork for billing and claims roles, contractEdit
+	// for Super Admin and Manager only.
+	mux.HandleFunc("GET /api/contract-rates", s.contractView(s.handleRateList))
+	mux.HandleFunc("POST /api/contract-rates", s.contractEdit(s.handleRateSave))
+	mux.HandleFunc("PUT /api/contract-rates/{id}", s.contractEdit(s.handleRateSave))
+	mux.HandleFunc("GET /api/contract-rates/plans", s.contractView(s.handleRatePlans))
+	mux.HandleFunc("POST /api/contract-rates/copy/preview", s.contractEdit(s.handleRateCopyPreview))
+	mux.HandleFunc("POST /api/contract-rates/copy/commit", s.contractEdit(s.handleRateCopyCommit))
+	mux.HandleFunc("GET /api/contract-rates/import/template", s.contractView(s.handleRateImportTemplate))
+	mux.HandleFunc("POST /api/contract-rates/import/preview", s.contractEdit(s.handleRateImportPreview))
+	mux.HandleFunc("POST /api/contract-rates/import/commit", s.contractEdit(s.handleRateImportCommit))
+	mux.HandleFunc("GET /api/contract-bundles", s.contractView(s.handleBundleList))
+	mux.HandleFunc("POST /api/contract-bundles", s.contractEdit(s.handleBundleSave))
+	mux.HandleFunc("PUT /api/contract-bundles/{id}", s.contractEdit(s.handleBundleSave))
+	mux.HandleFunc("GET /api/contract-audit", s.contractView(s.handleContractAudit))
+	mux.HandleFunc("GET /api/contract-settings", s.contractView(s.handleContractSettingsGet))
+	mux.HandleFunc("PUT /api/contract-settings", s.contractEdit(s.handleContractSettingsPut))
+	mux.HandleFunc("POST /api/contract-variance/preview", s.contractWork(s.handleVariancePreview))
+	mux.HandleFunc("POST /api/contract-variance/record", s.contractWork(s.handleVarianceRecord))
+	mux.HandleFunc("POST /api/contract-variance/recalculate", s.contractEdit(s.handleVarianceRecalc))
+	mux.HandleFunc("GET /api/contract-variance/report", s.contractView(s.handleVarianceReport))
+	mux.HandleFunc("GET /api/contract-variance/dashboard", s.contractView(s.handleVarianceDashboard))
+	mux.HandleFunc("GET /api/contract-variance/workqueue", s.contractView(s.handleWorkqueue))
+	mux.HandleFunc("GET /api/contract-variance/export", s.contractView(s.handleVarianceExport))
+	mux.HandleFunc("GET /api/contract-variance/assignees", s.contractView(s.handleAssignees))
+	mux.HandleFunc("GET /api/contract-variance/by-patient/{id}", s.contractView(s.handleVarianceByPatient))
+	mux.HandleFunc("GET /api/contract-variance/{id}", s.contractView(s.handleVarianceDetail))
+	mux.HandleFunc("PATCH /api/contract-variance/{id}", s.contractWork(s.handleVariancePatch))
+	mux.HandleFunc("POST /api/contract-variance/bulk", s.contractWork(s.handleVarianceBulk))
+
 	mux.HandleFunc("POST /api/batch", s.requireAuth(s.handleBatch))
 	mux.HandleFunc("GET /api/stream", s.requireAuth(s.handleStream))
 
@@ -558,6 +590,11 @@ func main() {
 	// Claims & Billing Settings k/v store and reason-code catalog. Additive, idempotent.
 	if err := s.ensureClaimSettingsSchema(context.Background()); err != nil {
 		log.Printf("claim settings: %v - Claims & Billing Settings will not persist until this is resolved", err)
+	}
+
+	// Contracted rates, bundles and payment variance snapshots. Additive and idempotent.
+	if err := s.ensureContractSchema(context.Background()); err != nil {
+		log.Printf("contract rates: %v - contracted rates and the payment variance check will not work until this is resolved", err)
 	}
 
 	// Uploaded medical records. Additive and idempotent, same as every other schema step here.

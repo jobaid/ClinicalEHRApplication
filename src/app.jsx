@@ -21,6 +21,9 @@ import { LabWorkspace, RxWorkspace } from "./LabRxWorkspaces";
 import IpDeviceAccess from "./IpDeviceAccess";
 import ClaimsBillingSettings from "./ClaimsBillingSettings";
 import WorkforceTodayCard from "./WorkforceTodayCard";
+import { VariancePreviewPanel, EraVarianceSummary, ContractVarianceArea, VarianceBadge, VarianceDetail } from "./ContractVariance";
+import { recordVariance, useVarianceByPatient, primaryVariance, LEDGER_FILTERS, ledgerFilterMatch } from "./contractVarianceUtils";
+import ContractRatesSettings from "./ContractRates";
 import { normalizeDx } from "./claimService";
 import {
   BACKUP_PERMISSIONS, HIGH_RISK_PERMISSIONS, permissionLabel, permissionHelp, myBackupPermissions,
@@ -903,6 +906,9 @@ function openReportPDF({ title, meta, rows, totalLabel, totalValue, filename, gr
 const money = (n) => Number(n || 0).toLocaleString("en-US", { style: "currency", currency: "USD" });
 const maskSSN = (ssn) => ssn ? `***-**-${ssn.slice(-4)}` : "—";
 const uid = (prefix) => `${prefix}${Math.floor(1000 + Math.random() * 9000)}`;
+// Posting ids live inside a charge's postings and are looked up by id (debits, the contract check),
+// so they need far more room than uid()'s four digits.
+const postingUid = (prefix = "PST") => `${prefix}${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
 const adjustedOf = (c) => c.paid + c.writeoff + (c.credits || 0);
 // Charges = paid + write-off + credits + remaining balance — this is never clamped, so a payment
 // larger than what was owed legitimately drives the balance negative (an overpayment), not $0.00.
@@ -1570,7 +1576,7 @@ function parse835(raw) {
     .map(s => s.trim())
     .filter(Boolean);
 
-  let payerName = "", totalPaymentAmount = 0, checkEft = "", paymentMethod = "";
+  let payerName = "", totalPaymentAmount = 0, checkEft = "", paymentMethod = "", paymentDate = "";
   const claims = [];
   let current = null;
 
@@ -1582,6 +1588,8 @@ function parse835(raw) {
     if (tag === "BPR") {
       totalPaymentAmount = parseFloat(el[2] || 0);
       paymentMethod = el[4] || "";
+      // BPR16: the date the payer issued the payment, CCYYMMDD.
+      if (/^\d{8}$/.test(el[16] || "")) paymentDate = `${el[16].slice(0, 4)}-${el[16].slice(4, 6)}-${el[16].slice(6, 8)}`;
     } else if (tag === "TRN") {
       checkEft = el[2] || "";
     } else if (tag === "N1" && el[1] === "PR") {
@@ -1603,8 +1611,13 @@ function parse835(raw) {
     } else if (tag === "NM1" && el[1] === "QC" && current) {
       current.patientName = [el[4], el[3]].filter(Boolean).join(" ") || el[3] || "";
     } else if (tag === "SVC" && current) {
-      const proc = (el[1] || "").split(":")[1] || el[1] || "";
-      current.services.push({ cpt: proc, charge: parseFloat(el[2] || 0), paid: parseFloat(el[3] || 0) });
+      const parts = (el[1] || "").split(":");
+      const proc = parts[1] || el[1] || "";
+      current.services.push({ cpt: proc, modifiers: parts.slice(2).filter(Boolean), charge: parseFloat(el[2] || 0), paid: parseFloat(el[3] || 0),
+        units: el[5] ? parseFloat(el[5]) : null, allowed: null });
+    } else if (tag === "AMT" && el[1] === "B6" && current && current.services.length) {
+      // Service-line allowed amount.
+      current.services[current.services.length - 1].allowed = parseFloat(el[2] || 0);
     } else if (tag === "CAS" && current) {
       const group = el[1];
       for (let i = 2; i + 1 < el.length; i += 3) {
@@ -1615,7 +1628,20 @@ function parse835(raw) {
   });
   if (current) claims.push(current);
 
-  return { payerName, totalPaymentAmount, checkEft, paymentMethod, claims };
+  // Per claim: the allowed amount (from AMT*B6 when every line states one) and the patient's share
+  // by kind (CAS PR 1 deductible, 2 coinsurance, 3 copay), for the contract check.
+  const cents = (n) => Math.round((Number(n) || 0) * 100);
+  claims.forEach(c => {
+    const pr = (code) => c.adjustments.filter(a => a.group === "PR" && a.reason === code).reduce((sum, a) => sum + cents(a.amount), 0) / 100;
+    c.deductible = pr("1");
+    c.coinsurance = pr("2");
+    c.copay = pr("3");
+    c.allowed = c.services.length && c.services.every(sv => sv.allowed != null)
+      ? c.services.reduce((sum, sv) => sum + cents(sv.allowed), 0) / 100 : null;
+    c.adjustmentReasons = [...new Set(c.adjustments.filter(a => a.group === "CO").map(a => `CO-${a.reason}`))].join(", ");
+    c.denialReason = c.statusCode === "4" ? (c.adjustments.map(a => `${a.group}-${a.reason}`).join(", ") || "Denied") : "";
+  });
+  return { payerName, totalPaymentAmount, checkEft, paymentMethod, paymentDate, claims };
 }
 
 // Builds a synthetic but structurally valid 835 from the app's current submitted
@@ -2921,6 +2947,9 @@ function ClinicApp({
     [postingSessions]
   );
   const isBillingOversightRole = session.role === "SUPER_ADMIN" || session.role === "MANAGER";
+  // Contracted rates and the payment variance check. The API enforces the same rules.
+  const canSeeContracts = isBillingOversightRole || ["billing", "claims", "reports"].some(t => allowedTabs.includes(t));
+  const canWorkContracts = isBillingOversightRole || ["billing", "claims"].some(t => allowedTabs.includes(t));
   const insurancePerms = useInsurancePermissions(session, rolePermissions);
   // Badge on the floating Tickler button: open items assigned to me that are due today or overdue.
   const ticklerBadgeCount = ticklers.filter(t => t.assignedToUid === session.uid && t.status === "Open" && t.reminderDate <= TODAY).length;
@@ -3050,10 +3079,13 @@ function ClinicApp({
   // running balance. Write-offs/credits can never exceed the charge's remaining room, but a cash
   // payment (field "paid") is posted in full even past that room — the charge is then legitimately
   // overpaid and balanceOf() goes negative rather than silently truncating the payment.
-  function postToChargeMulti(chargeId, entries) {
-    if (!myOpenBatch) { alert("Open your batch before posting payments — see the batch status in the header."); return; }
+  // Returns a promise for the saved postings (null when nothing was posted). Insurance payments are
+  // then checked against the contracted rates; that check is informational and never blocks or
+  // changes the posting, so its failure is only reported to `options.onVariance`.
+  function postToChargeMulti(chargeId, entries, options = {}) {
+    if (!myOpenBatch) { alert("Open your batch before posting payments — see the batch status in the header."); return Promise.resolve(null); }
     const target = charges.find(c => c.id === chargeId);
-    if (!target) return;
+    if (!target) return Promise.resolve(null);
     let room = Math.max(0, target.charge - target.paid - target.writeoff - (target.credits || 0));
     const applied = [];
     entries.forEach(entry => {
@@ -3064,9 +3096,13 @@ function ClinicApp({
       room -= amt;
       // Generated once and shared by the posting record and its transaction, so a later
       // System Debit can look up and remove both by the same id.
-      applied.push({ ...entry, amount: amt, postingId: uid("PST") });
+      applied.push({ ...entry, amount: amt, postingId: postingUid() });
     });
-    if (applied.length === 0) return;
+    if (applied.length === 0) return Promise.resolve(null);
+    // One id shared by a payment and the write-off posted with it, so the contract check can tell
+    // which adjustment belongs to which EOB.
+    const remitId = postingUid("RMT");
+    applied.forEach(e => { e.posting = { ...e.posting, remitId }; });
 
     const fieldDeltas = {};
     applied.forEach(e => { fieldDeltas[e.field] = (fieldDeltas[e.field] || 0) + e.amount; });
@@ -3079,11 +3115,26 @@ function ClinicApp({
     applied.forEach(e => {
       batch.set(docRef("transactions", uid("TXN")), { postingId: e.postingId, batchId: myOpenBatch.id, chargeId, patientId: target.patientId, type: e.txnType, amount: e.amount, date: e.posting.date || TODAY, source: e.posting.insuranceName || e.posting.payer || e.posting.method || "Manual", reference: e.posting.reference || e.posting.checkNumber || "" });
     });
-    batch.commit();
+    const saved = batch.commit();
     applied.forEach(e => addAudit(target.patientId, e.auditLabel, "charge", chargeId, null, `${money(e.amount)} — ${e.posting.notes || e.posting.type || ""}`.trim()));
+    const checkLines = applied
+      .filter(e => e.field === "paid" && e.posting.insuranceName && e.posting.type !== "Patient Credit")
+      .map(e => ({ chargeId, postingId: e.postingId, ignoreReason: options.varianceIgnoreReason || "" }));
+    return Promise.resolve(saved).then(async () => {
+      if (checkLines.length) {
+        const result = await recordVariance("manual", checkLines);
+        options.onVariance?.(result);
+      }
+      return applied;
+    }).catch(err => {
+      // The batch write itself failed, so nothing was posted. Say so: a payment that silently did
+      // not save is worse than an interruption.
+      alert(`The posting could not be saved: ${err?.message || "unknown error"}. Nothing was changed on this charge.`);
+      return null;
+    });
   }
   function postToCharge(chargeId, entry) {
-    postToChargeMulti(chargeId, [entry]);
+    return postToChargeMulti(chargeId, [entry]);
   }
 
   // Guided manual posting (Post payments > Manual post): a single payment plus an optional,
@@ -3108,8 +3159,8 @@ function ClinicApp({
         posting: { type: "Write-off", reason: form.writeoffReason, checkNumber: form.checkNumber, date: form.paymentDate, notes: `Allowed ${money(Number(form.allowedAmount) || 0)} of billed ${money(Number(form.billedAmount) || 0)}` },
       });
     }
-    if (entries.length === 0) return;
-    postToChargeMulti(chargeId, entries);
+    if (entries.length === 0) return Promise.resolve(null);
+    return postToChargeMulti(chargeId, entries, { varianceIgnoreReason: form.varianceIgnoreReason, onVariance: form.onVariance });
   }
 
   function postCheckPayment(chargeId, form) {
@@ -3383,25 +3434,70 @@ function ClinicApp({
   }
 
   // Electronic remittance (835) posting: apply parsed, matched claim rows in one batch.
-  function postERABatch(matchedRows, meta = {}) {
-    if (!myOpenBatch) { alert("Open your batch before posting a remittance — see the batch status in the header."); return; }
+  // Each row adds a payment posting and its contractual adjustment to the charge (so the ledger shows
+  // the EOB), then the whole remittance is checked against the contracted rates. Returns a promise
+  // for that check's summary; the check never changes what was posted.
+  async function postERABatch(matchedRows, meta = {}) {
+    if (!myOpenBatch) { alert("Open your batch before posting a remittance — see the batch status in the header."); return null; }
     const batch = newBatch();
+    // Two rows of one file can hit the same charge (a reversal and a repost): each applies against
+    // the running state, not the state from before the file.
+    const working = {};
+    const checkLines = [];
+    const reference = meta.reference || "";
+    const payDate = meta.paymentDate || TODAY;
     matchedRows.forEach(row => {
-      const target = charges.find(c => c.id === row.chargeId);
-      if (!target) return;
-      const room = Math.max(0, target.charge - target.paid - target.writeoff);
+      const base = charges.find(c => c.id === row.chargeId);
+      if (!base) return;
+      const t = working[row.chargeId] || (working[row.chargeId] = { paid: base.paid || 0, writeoff: base.writeoff || 0, credits: base.credits || 0, postings: [...(base.postings || [])], charge: base.charge, patientId: base.patientId });
+      const room = Math.max(0, t.charge - t.paid - t.writeoff - t.credits);
       const paidApplied = Math.min(room, row.paid || 0);
       const writeoffApplied = Math.min(room - paidApplied, row.writeoff || 0);
-      batch.update(docRef("charges", row.chargeId), { paid: target.paid + paidApplied, writeoff: target.writeoff + writeoffApplied });
-      if (paidApplied > 0) batch.set(docRef("transactions", uid("TXN")), { batchId: myOpenBatch.id, chargeId: row.chargeId, patientId: target.patientId, type: "payment", amount: paidApplied, date: TODAY, source: meta.source || "Payer ERA", reference: meta.reference || "" });
-      if (writeoffApplied > 0) batch.set(docRef("transactions", uid("TXN")), { batchId: myOpenBatch.id, chargeId: row.chargeId, patientId: target.patientId, type: "writeoff", amount: writeoffApplied, date: TODAY, source: "Contractual adjustment", reference: meta.reference || "" });
+      const remitId = postingUid("RMT");
+      const fmt = (n) => (Number(n) || 0).toFixed(2);
+      const eob = {
+        insuranceName: meta.source || "Payer ERA", payer: meta.source || "Payer ERA", checkNumber: reference, reference,
+        date: payDate, source: "era", remitId, claimStatus: row.statusCode || "", payerClaimNumber: row.payerClaimNumber || "",
+        allowedAmount: row.allowed == null ? "" : fmt(row.allowed), deductible: fmt(row.deductible), coinsurance: fmt(row.coinsurance), copay: fmt(row.copay),
+        denialReason: row.denialReason || "",
+      };
+      let paymentId = "";
+      if (paidApplied > 0) {
+        paymentId = postingUid();
+        t.paid += paidApplied;
+        t.postings.push({ id: paymentId, field: "paid", amount: paidApplied, debited: 0, postedBy: session.name, postedAt: nowIso(), type: "Insurance Credit", notes: `835 ${reference}`.trim(), ...eob });
+        batch.set(docRef("transactions", uid("TXN")), { postingId: paymentId, batchId: myOpenBatch.id, chargeId: row.chargeId, patientId: t.patientId, type: "payment", amount: paidApplied, date: TODAY, source: meta.source || "Payer ERA", reference });
+      }
+      if (writeoffApplied > 0) {
+        const adjId = postingUid();
+        t.writeoff += writeoffApplied;
+        t.postings.push({ id: adjId, field: "writeoff", amount: writeoffApplied, debited: 0, postedBy: session.name, postedAt: nowIso(), type: "Contractual Adjustment", reason: row.adjustmentReasons || "CO", checkNumber: reference, reference, date: payDate, source: "era", remitId });
+        batch.set(docRef("transactions", uid("TXN")), { postingId: adjId, batchId: myOpenBatch.id, chargeId: row.chargeId, patientId: t.patientId, type: "writeoff", amount: writeoffApplied, date: TODAY, source: "Contractual adjustment", reference });
+      }
+      if (paymentId) {
+        checkLines.push({ chargeId: row.chargeId, postingId: paymentId });
+      } else if (row.statusCode !== "19" && row.statusCode !== "22") {
+        // A denial or a $0 payment (all to deductible) has no payment posting but is still checked.
+        checkLines.push({ chargeId: row.chargeId, payerName: eob.insuranceName, paymentDate: payDate, reference, allowed: eob.allowedAmount,
+          deductible: eob.deductible, copay: eob.copay, coinsurance: eob.coinsurance, denied: row.statusLabel === "Denied", denialReason: row.denialReason || "" });
+      }
+    });
+    Object.entries(working).forEach(([chargeId, t]) => {
+      batch.update(docRef("charges", chargeId), { paid: t.paid, writeoff: t.writeoff, postings: t.postings });
     });
     claims.forEach(cl => {
       const row = matchedRows.find(r => r.claimId === cl.id);
       if (!row) return;
       batch.update(docRef("claims", cl.id), { status: row.statusLabel === "Denied" ? "Denied" : "Paid" });
     });
-    batch.commit();
+    try {
+      await batch.commit();
+    } catch (err) {
+      alert(`The remittance could not be posted: ${err?.message || "unknown error"}. Nothing was changed.`);
+      return { posted: false };
+    }
+    const result = await recordVariance("era", checkLines);
+    return { posted: true, variance: result };
   }
 
   // ----- User account administration (SUPER_ADMIN only — also enforced by firestore.rules,
@@ -3891,6 +3987,7 @@ function ClinicApp({
             revenueByMonth={revenueByMonth} claimStatusData={claimStatusData} charges={charges} patientById={patientById}
             transactions={transactions} patients={patients} policies={policies}
             batches={batches} userAccounts={userAccounts} session={session} isOversight={isBillingOversightRole}
+            insurances={insurances} onOpenPatient={openBillingFor} canWorkContracts={canWorkContracts}
           />
         )}
 
@@ -3911,6 +4008,7 @@ function ClinicApp({
             saveInsurance={saveInsurance} setInsuranceStatus={setInsuranceStatus} deleteInsurance={deleteInsurance}
             physicians={physicians} cptCatalog={cptCatalog} charges={charges} appointments={appointments}
             savePhysician={savePhysician} saveCptCode={saveCptCode} setCatalogEntryActive={setCatalogEntryActive}
+            canSeeContracts={canSeeContracts}
           />
         )}
 
@@ -4151,6 +4249,7 @@ function SettingsWorkspace(props) {
     rolePermissions, saveRolePermissions, allNav,
     insurances, policies, saveInsurance, setInsuranceStatus, deleteInsurance,
     physicians, cptCatalog, charges, appointments, savePhysician, saveCptCode, setCatalogEntryActive,
+    canSeeContracts,
   } = props;
 
   const canSeeBackup = backupPerms.permissions.length > 0 || backupPerms.superAdmin;
@@ -4170,6 +4269,8 @@ function SettingsWorkspace(props) {
     { key: "practice", label: "Practice catalog", icon: Stethoscope, show: isAccountAdmin },
     { key: "claimsBilling", label: "Claims & Billing Settings", icon: Receipt,
       show: backupPerms.superAdmin || backupPerms.permissions.includes("CLAIM_SETTINGS_MANAGE") },
+    // Fee schedules and bundle rates. Billers see them read-only; Super Admin and Manager edit.
+    { key: "contracts", label: "Contracted Rates", icon: Receipt, show: Boolean(canSeeContracts) },
     { key: "batch", label: "Batch management", icon: Landmark, show: true },
     { key: "password", label: "Change password", icon: KeyRound, show: true },
     { key: "security", label: "Security & devices", icon: ShieldCheck, show: true },
@@ -4240,6 +4341,9 @@ function SettingsWorkspace(props) {
               onOpenPracticeCatalog={() => setSection("practice")}
               onOpenInsuranceAdmin={() => setSection("insurance")}
             />
+          )}
+          {active === "contracts" && (
+            <ContractRatesSettings insurances={insurances} isAdmin={isBillingOversightRole} />
           )}
           {active === "batch" && (
             <BatchManagement batches={batches} session={session} isOversight={isBillingOversightRole}
@@ -6314,14 +6418,20 @@ function ManualPosting({ charges, claims, patients, patientById, policies, onPos
       };
     }
 
-    onPostManualLine(chargeId, { ...form, checkNumber: reference || form.checkNumber, paymentDate: postDate });
+    const logId = postingUid("LOG");
+    // The contract check arrives after the posting is saved; it only adds a badge to this log line.
+    const onVariance = (result) => {
+      const res = result?.results?.[0];
+      setPostedLines(prev => prev.map(l => (l.id === logId ? { ...l, variance: res?.row || null, varianceError: result?.error || res?.error || "" } : l)));
+    };
+    onPostManualLine(chargeId, { ...form, checkNumber: reference || form.checkNumber, paymentDate: postDate, onVariance });
 
     const name = patientById[current.patientId]?.name || current.patientId;
     const parts = [];
     if (amt > 0) parts.push(`${money(amt)} payment`);
     if (Number(form.writeoff) > 0) parts.push(`${money(Number(form.writeoff))} write-off`);
     setPostedLines(prev => [{
-      id: uid("LOG"),
+      id: logId,
       amount: amt,
       chargeId,
       text: `${name} (${current.patientId}) — ${fmtDate(current.dos)} · ${current.cpt}: ${parts.join(" + ")}`,
@@ -6592,7 +6702,13 @@ function ManualPosting({ charges, claims, patients, patientById, policies, onPos
         <Card className="p-3 mt-4">
           <SectionTitle>Posted with this payment</SectionTitle>
           <div className="space-y-1">
-            {postedLines.map(l => <p key={l.id} className="text-emerald-700 text-xs">✓ {l.text}</p>)}
+            {postedLines.map(l => (
+              <p key={l.id} className="text-emerald-700 text-xs flex flex-wrap items-center gap-2">
+                <span>✓ {l.text}</span>
+                {l.variance && <VarianceBadge row={l.variance} size="xs" />}
+                {l.varianceError && <span className="text-slate-400">contract check not saved: {l.varianceError}</span>}
+              </p>
+            ))}
           </div>
           <p className="text-xs text-slate-500 mt-2 border-t border-slate-100 pt-2">
             {postedLines.length} posting{postedLines.length === 1 ? "" : "s"} · {money(allocated)} allocated
@@ -6702,6 +6818,8 @@ function ManualLinePostingForm({ charge, policies, defaultCheckNumber, defaultPo
     checkNumber: defaultCheckNumber || "", insuranceName: policies[0]?.insuranceCompany || "", paymentDate: defaultPostDate || TODAY,
     amount: "", allowedAmount: "", copay: "", coinsurance: "", deductible: "", writeoff: "", writeoffReason: "", notes: "",
   });
+  // null = follow up any contract variance as usual; a string = the biller chose not to, and why.
+  const [varianceIgnoreReason, setVarianceIgnoreReason] = useState(null);
   const [error, setError] = useState("");
   // Fields that invalidate a prior auto-filled deductible when the biller edits them. Entering a
   // deductible directly flips `dedTouched` on so the auto-fill backs off until the biller edits
@@ -6777,10 +6895,12 @@ function ManualLinePostingForm({ charge, policies, defaultCheckNumber, defaultPo
     if (writeoffAmt > 0 && !f.writeoffReason.trim()) { setError("A write-off reason is required."); return; }
     if (overAllocated) { setError(`Copay + coinsurance + deductible (${money(patientRespNum)}) can't exceed the allowed amount (${money(allowedNum)}).`); return; }
     if (receivedExceedsRemaining) { setError(`Amount received (${money(receivedNum)}) exceeds the remaining allowed (${money(remainingAllowed)}) after patient responsibility.`); return; }
+    if (varianceIgnoreReason !== null && !varianceIgnoreReason.trim()) { setError("Give a reason for not following up the contract variance, or untick that box."); return; }
     setError("");
     // onSubmit re-checks the claim against live data and can refuse: the balance may have been
     // paid by another biller since this panel opened, or the amount may exceed what is owed.
-    const outcome = onSubmit({ ...f, amount: amt, writeoff: writeoffAmt, billedAmount: charge.charge, allowOverpayment: allowOver });
+    const outcome = onSubmit({ ...f, amount: amt, writeoff: writeoffAmt, billedAmount: charge.charge, allowOverpayment: allowOver,
+      varianceIgnoreReason: varianceIgnoreReason ? varianceIgnoreReason.trim() : "" });
     if (outcome && outcome.error) {
       setError(outcome.error);
       setOfferOverpayment(Boolean(outcome.overpayment));
@@ -6861,6 +6981,10 @@ function ManualLinePostingForm({ charge, policies, defaultCheckNumber, defaultPo
       )}
 
       <Field label="Notes"><textarea className={`${inputCls} h-16 resize-none`} value={f.notes} onChange={set("notes")} /></Field>
+      {/* Checked against the contracted rate while the biller types; posting is never blocked by it. */}
+      <VariancePreviewPanel chargeId={charge.id} payerName={f.insuranceName} paymentDate={f.paymentDate} amount={f.amount}
+        allowed={f.allowedAmount} copay={f.copay} coinsurance={f.coinsurance} deductible={f.deductible} writeoff={f.writeoff}
+        ignoreReason={varianceIgnoreReason} onIgnoreReason={setVarianceIgnoreReason} />
       {error && <p className="text-rose-600 text-xs mb-2">{error}</p>}
       {/* Shown only after a payment was refused for exceeding the balance. The ledger supports
           overpayments - the surplus becomes a patient credit - so this is a confirmation, not a
@@ -6885,6 +7009,8 @@ function ElectronicRemittance({ claims, patientById, chargeById, onPostERA, onPo
   const [error, setError] = useState("");
   const [postedMsg, setPostedMsg] = useState("");
   const [manualMatch, setManualMatch] = useState({}); // parsed claimId -> chargeId override
+  const [posting, setPosting] = useState(false);
+  const [varianceResult, setVarianceResult] = useState(null);
 
   function loadSample() {
     const sample = generateSampleERA(claims, patientById, chargeById);
@@ -6949,11 +7075,16 @@ function ElectronicRemittance({ claims, patientById, chargeById, onPostERA, onPo
     return () => onPostingSession("era", null);
   }, [onPostingSession, parsed, eraTotal, eraPostable]);
 
-  function postAllMatched() {
+  async function postAllMatched() {
     const matched = rowsForPosting.filter(r => r.chargeId);
-    if (matched.length === 0) return;
-    onPostERA(matched, { source: parsed.payerName || "Payer ERA", reference: parsed.checkEft || "" });
-    setPostedMsg(`Posted ${matched.length} claim payment${matched.length > 1 ? "s" : ""} from remittance ${parsed.checkEft || ""}.`);
+    if (matched.length === 0 || posting) return;
+    setPosting(true); setVarianceResult(null);
+    const ref = parsed.checkEft || "";
+    const out = await onPostERA(matched, { source: parsed.payerName || "Payer ERA", reference: ref, paymentDate: parsed.paymentDate || "" });
+    setPosting(false);
+    if (out && out.posted === false) return;
+    setPostedMsg(`Posted ${matched.length} claim payment${matched.length > 1 ? "s" : ""} from remittance ${ref}.`);
+    setVarianceResult(out?.variance || null);
     setParsed(null); setRawText("");
   }
 
@@ -7031,13 +7162,14 @@ function ElectronicRemittance({ claims, patientById, chargeById, onPostERA, onPo
 
           <div className="flex items-center justify-between mt-4">
             <p className="text-xs text-slate-400 max-w-md">Unmatched rows didn't find a claim with a matching internal claim ID and won't be posted automatically — reconcile those from the Claims tab.</p>
-            <button onClick={postAllMatched} disabled={matchedCount === 0 || !hasOpenBatch} title={hasOpenBatch ? "" : "Open your batch first"} className="flex items-center gap-1.5 bg-teal-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-teal-700 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
+            <button onClick={postAllMatched} disabled={matchedCount === 0 || !hasOpenBatch || posting} title={hasOpenBatch ? "" : "Open your batch first"} className="flex items-center gap-1.5 bg-teal-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-teal-700 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap">
               <CreditCard size={15} /> Post {matchedCount} matched claim{matchedCount === 1 ? "" : "s"}
             </button>
           </div>
         </>
       )}
       {postedMsg && <p className="text-emerald-600 text-sm mt-3">{postedMsg}</p>}
+      {varianceResult && <EraVarianceSummary result={varianceResult} />}
     </div>
   );
 }
@@ -7852,8 +7984,15 @@ function ClaimLedgerTab({
   const [showStatement, setShowStatement] = useState(false);
   const [dialog, setDialog] = useState(null); // { type, chargeId }
   const [applyPool, setApplyPool] = useState(null); // 'patient' | 'insurance' | null
+  // Contract variance per line. Informational only: it filters and badges rows, and never feeds
+  // the balances below, which stay computed from every charge.
+  const postingsKey = charges.map(c => `${c.id}:${(c.postings || []).length}`).join("|");
+  const variance = useVarianceByPatient(patientId, postingsKey);
+  const [varianceFilter, setVarianceFilter] = useState("all");
+  const [varianceOpen, setVarianceOpen] = useState(null);
 
   const sorted = [...charges].sort((a, b) => b.dos.localeCompare(a.dos));
+  const shown = sorted.filter(c => ledgerFilterMatch(varianceFilter, variance.byCharge[c.id]));
   const selected = charges.find(c => c.id === selectedId) || sorted[0];
   const hasClaim = (chargeId) => claims.some(cl => cl.chargeId === chargeId);
 
@@ -7889,6 +8028,12 @@ function ClaimLedgerTab({
       <div className="flex items-center justify-between mb-3">
         <h3 className="font-medium text-slate-700">DOS / claim summary</h3>
         <div className="flex items-center gap-2">
+          {variance.rows.length > 0 && (
+            <select value={varianceFilter} onChange={(e) => setVarianceFilter(e.target.value)} aria-label="Filter by contract check"
+              className="border border-slate-300 text-slate-700 text-xs px-2 py-1.5 rounded-lg bg-white">
+              {LEDGER_FILTERS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          )}
           <button onClick={() => setShowStatement(true)} className="flex items-center gap-1.5 border border-slate-300 text-slate-700 text-xs px-3 py-1.5 rounded-lg hover:bg-slate-50"><FileText size={13} /> Generate statement</button>
           <button onClick={() => setShowAddCharge(true)} className="flex items-center gap-1.5 bg-teal-600 text-white text-xs px-3 py-1.5 rounded-lg hover:bg-teal-700"><Plus size={13} /> Add charge</button>
         </div>
@@ -7907,19 +8052,23 @@ function ClaimLedgerTab({
               <th className="px-4 py-2.5 font-medium">Physician</th>
               <th className="px-4 py-2.5 font-medium">Referral physician</th>
               <th className="px-4 py-2.5 font-medium">Payer</th>
+              <th className="px-4 py-2.5 font-medium">Contract check</th>
               <th className="px-4 py-2.5 font-medium"></th>
             </tr>
           </thead>
           <tbody>
-            {sorted.map(c => {
+            {shown.map(c => {
               const bal = balanceOf(c);
               const isSelected = selected && c.id === selected.id;
+              const checks = variance.byCharge[c.id] || [];
+              const vrow = primaryVariance(checks);
+              const flag = vrow?.status === "UNDERPAID" ? "border-l-4 border-l-rose-400" : vrow?.status === "OVERPAID" ? "border-l-4 border-l-violet-400" : "";
               return (
                 <tr
                   key={c.id}
                   onClick={() => setSelectedId(c.id)}
                   onContextMenu={(e) => { e.stopPropagation(); openMenu(e, c.id); }}
-                  className={`border-b border-slate-100 last:border-0 cursor-pointer select-none ${isSelected ? "bg-teal-50/70" : "hover:bg-slate-50"}`}
+                  className={`border-b border-slate-100 last:border-0 cursor-pointer select-none ${flag} ${isSelected ? "bg-teal-50/70" : "hover:bg-slate-50"}`}
                 >
                   <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">{fmtDate(c.dos)}</td>
                   <td className="px-4 py-2.5 font-medium text-slate-800">{c.cpt}</td>
@@ -7934,15 +8083,28 @@ function ClaimLedgerTab({
                   <td className="px-4 py-2.5 text-slate-500">{c.referralPhysician || "—"}</td>
                   <td className="px-4 py-2.5 text-slate-600">{payerLabel(c, policies)}</td>
                   <td className="px-4 py-2.5">
+                    {vrow ? (
+                      <button onClick={(e) => { e.stopPropagation(); setVarianceOpen(vrow.id); }} className="text-left hover:opacity-80"
+                        title={`Expected ${money((vrow.expectedCents ?? 0) / 100)} · allowed ${money((vrow.allowedCents ?? 0) / 100)}${checks.length > 1 ? ` · ${checks.length} payers checked` : ""} — click for the calculation`}>
+                        <VarianceBadge row={vrow} size="xs" />
+                      </button>
+                    ) : <span className="text-xs text-slate-300">—</span>}
+                  </td>
+                  <td className="px-4 py-2.5">
                     <button onClick={(e) => { e.stopPropagation(); openMenu(e, c.id); }} className="text-slate-400 hover:text-slate-700 px-1" title="More actions (or right-click the row)">⋯</button>
                   </td>
                 </tr>
               );
             })}
-            {sorted.length === 0 && <tr><td colSpan={11} className="px-4 py-6 text-center text-slate-400">No charges on file yet.</td></tr>}
+            {sorted.length === 0 && <tr><td colSpan={12} className="px-4 py-6 text-center text-slate-400">No charges on file yet.</td></tr>}
+            {sorted.length > 0 && shown.length === 0 && <tr><td colSpan={12} className="px-4 py-6 text-center text-slate-400">No lines match this contract-check filter.</td></tr>}
           </tbody>
         </table>
       </Card>
+      {varianceFilter !== "all" && <p className="text-[11px] text-slate-400 -mt-4 mb-4">The filter hides lines only; the totals below still include every charge.</p>}
+      {varianceOpen && (
+        <VarianceDetail id={varianceOpen} canWork onChanged={variance.reload} onClose={(next) => setVarianceOpen(next || null)} />
+      )}
 
       {/* ---------- DIV 2: per-DOS details ---------- */}
       {selected && <PerDosDetails charge={selected} claims={claims} policies={policies} hasClaim={hasClaim(selected.id)} onGenerateClaim={onGenerateClaim} onDebitPosting={onDebitPosting} />}
@@ -9556,7 +9718,7 @@ function Claims({ claims, patientById, onSubmit, charges, policies, perms, onSav
 
 // ---------- Reports ----------
 
-function Reports({ revenueByMonth, claimStatusData, charges, patientById, transactions, patients, policies, batches, userAccounts, session, isOversight }) {
+function Reports({ revenueByMonth, claimStatusData, charges, patientById, transactions, patients, policies, batches, userAccounts, session, isOversight, insurances, onOpenPatient, canWorkContracts }) {
   const [view, setView] = useState("overview");
 
   return (
@@ -9566,8 +9728,13 @@ function Reports({ revenueByMonth, claimStatusData, charges, patientById, transa
         <div className="flex items-center gap-1 border border-slate-200 bg-white rounded-lg p-1">
           <button onClick={() => setView("overview")} className={`px-3 py-1.5 text-sm rounded-md ${view === "overview" ? "bg-slate-900 text-white" : "text-slate-500 hover:bg-slate-50"}`}>Overview</button>
           <button onClick={() => setView("center")} className={`px-3 py-1.5 text-sm rounded-md ${view === "center" ? "bg-slate-900 text-white" : "text-slate-500 hover:bg-slate-50"}`}>Report center</button>
+          <button onClick={() => setView("contracts")} className={`px-3 py-1.5 text-sm rounded-md ${view === "contracts" ? "bg-slate-900 text-white" : "text-slate-500 hover:bg-slate-50"}`}>Contract variance</button>
         </div>
       </div>
+
+      {view === "contracts" && (
+        <ContractVarianceArea insurers={insurances} onOpenPatient={onOpenPatient} canWork={canWorkContracts} isAdmin={isOversight} />
+      )}
 
       {view === "overview" && (
         <div className="grid grid-cols-2 gap-4">
